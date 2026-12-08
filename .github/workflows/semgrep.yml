@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   semgrep:
     uses: vcolombo/github-workflows/.github/workflows/semgrep.yml@cfdd3d764fa695e9dc03d4e556b1cdb89720bdcf
