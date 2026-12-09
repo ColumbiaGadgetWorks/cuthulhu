@@ -74,8 +74,8 @@ impl std::fmt::Display for DeviceError {
             // that the verb is not legal now — `CutStatus::actions` is what says which are.
             DeviceError::Busy => write!(f, "the cutter cannot do that right now"),
             // A transport write that timed out, or a pass that never reported itself finished
-            // inside the completion poll's 60s. "Stopped answering" would be false of the
-            // second: a cutter that keeps replying "still moving" for a minute answers every
+            // inside the completion poll's budget (`completion_budget`). "Stopped answering" would
+            // be false of the second: a cutter that keeps replying "still moving" answers every
             // poll and still ends up here.
             DeviceError::Timeout => write!(f, "the cutter took too long"),
             // An underlying `write` returned `Ok(0)` with bytes still to go, so `write_all`
@@ -495,19 +495,43 @@ fn await_reply(
     }
 }
 
+/// The floor of the completion poll: what a short pass, or a machine that has stopped, gets.
+const COMPLETION_FLOOR: Duration = Duration::from_secs(60);
+
+/// How long the completion poll waits for `job` to report itself finished. The poll starts once
+/// the last chunk is accepted, and a machine buffers kilobytes of moves, so a slow pass of short
+/// chords can still be cutting a minute later; a fixed cap then reports a cut that is still
+/// running as failed. The pass's whole path at its speed, doubled, on top of the floor, is an
+/// upper bound on what can still be queued in the machine.
+// ponytail: a speed step is taken as 10 mm/s (a Silhouette's speed is roughly cm/s; nothing in
+// this repo measures it), and a pass with no speed as step 1. Ask the Driver for a duration
+// estimate instead if a machine whose step means something else gets polled.
+fn completion_budget(job: &Job) -> Duration {
+    const MM_PER_S_PER_STEP: f64 = 10.0;
+    let length: f64 = job.polylines.iter()
+        .flat_map(|p| p.windows(2))
+        .map(|w| ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt())
+        .filter(|d| d.is_finite())
+        .sum();
+    let speed = job.settings.speed.unwrap_or(1).max(1) as f64 * MM_PER_S_PER_STEP;
+    let repeats = job.settings.repeat_count.max(1) as f64;
+    COMPLETION_FLOOR + Duration::from_secs_f64((2.0 * length * repeats / speed).min(24.0 * 3600.0))
+}
+
 /// Completion policy per brief/protocol doc: machines that can report status
-/// get polled (`ENQ` + read, 250ms interval, 60s cap); machines that can't
+/// get polled (`ENQ` + read, 250ms interval, capped at `budget`); machines that can't
 /// (`needs_operator_pass_confirm`) wait for an explicit `confirm_pass_done`.
 /// Checks `cancel_flag` at the top of each poll iteration.
 fn resolve_pass_completion(
     driver: &(dyn Driver + Send),
     transport: &mut dyn Transport,
     cancel_flag: &AtomicBool,
+    budget: Duration,
 ) -> Result<PassCompletion, DeviceError> {
     if driver.caps().needs_operator_pass_confirm {
         return Ok(PassCompletion::NeedsConfirm);
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + budget;
     let interval = Duration::from_millis(250);
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -519,7 +543,7 @@ fn resolve_pass_completion(
         match transport.read(&mut buf, interval) {
             Ok(n) if n > 0 && buf[0] == b'0' => return Ok(PassCompletion::Ready),
             // Unloaded media can never become ready on its own — fail with a
-            // real reason instead of silently polling out the 60s deadline.
+            // real reason instead of silently polling out the deadline.
             Ok(n) if n > 0 && buf[0] == b'2' => {
                 return Err(DeviceError::Io("the cutter reports its media is unloaded".to_string()))
             }
@@ -632,7 +656,8 @@ fn run_from_pass(
         }
         TransmitOutcome::Completed => {}
     }
-    match resolve_pass_completion(driver, transport, cancel_flag)? {
+    let budget = completion_budget(&passes[pass_index].job);
+    match resolve_pass_completion(driver, transport, cancel_flag, budget)? {
         PassCompletion::Cancelled => Ok(PassRunOutcome::Cancelled { pass_index, submitted_bytes: sent_bytes }),
         PassCompletion::NeedsConfirm => {
             let awaiting = DeviceState::AwaitingCompletion { job_id, pass_index };
@@ -691,7 +716,7 @@ fn perform_cancel(
 }
 
 /// After a cancel, best-effort check whether the device is actually ready
-/// (confirmed via a short bounded ENQ poll, distinct from the full 60s
+/// (confirmed via a short bounded ENQ poll, distinct from the full
 /// pass-completion budget) — never true for `needs_operator_pass_confirm`
 /// machines, which can't be polled at all. Paced like `resolve_pass_completion`
 /// so a device that replies "not ready" promptly still gets real wall-clock
@@ -2199,5 +2224,23 @@ mod tests {
         assert!(matches!(&err, DeviceError::Io(m) if m.contains("no answer")), "{err:?}");
         assert_eq!(*written.lock().unwrap(), b"SEARCH".to_vec());
         mgr.shutdown();
+    }
+
+    /// The poll starts after the last chunk is accepted, so a long slow pass must get longer than
+    /// the floor or it is reported failed while the machine is still cutting its buffered tail.
+    #[test]
+    fn completion_budget_scales_with_the_pass_and_never_drops_below_the_floor() {
+        use geometry::Point;
+        let line = |len: f64| vec![Point { x: 0.0, y: 0.0 }, Point { x: len, y: 0.0 }];
+        let job = |polylines, speed| Job::new(polylines, Settings { speed, ..Settings::default() });
+        assert_eq!(completion_budget(&empty_job()), COMPLETION_FLOOR);
+        // 1000 mm at step 1 (10 mm/s) is 100 s of cutting; doubled for margin.
+        assert_eq!(completion_budget(&job(vec![line(1000.0)], Some(1))), COMPLETION_FLOOR + Duration::from_secs(200));
+        assert_eq!(completion_budget(&job(vec![line(1000.0)], Some(10))), COMPLETION_FLOOR + Duration::from_secs(20));
+        assert_eq!(completion_budget(&job(vec![line(1000.0)], None)), completion_budget(&job(vec![line(1000.0)], Some(1))),
+            "no speed is taken as the slowest");
+        let mut twice = job(vec![line(500.0), line(500.0)], Some(1));
+        twice.settings.repeat_count = 2;
+        assert_eq!(completion_budget(&twice), COMPLETION_FLOOR + Duration::from_secs(400));
     }
 }

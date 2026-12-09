@@ -60,9 +60,11 @@ pub struct Executed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Motion { Rapid, Linear, Cw, Ccw, None }
 
-/// How far a linearised arc may stray from the true curve, in mm. Well inside what a drag
-/// blade holds, and small enough that a 1 mm circle still gets a dozen chords.
-const ARC_TOLERANCE_MM: f64 = 0.01;
+/// How far a linearised arc may stray from the true curve, in mm. Still well inside what a drag
+/// blade holds (its offset alone is ~0.25 mm), and coarse enough that a slow pass is not
+/// kilobytes of tiny chords: the machine buffers what it is sent, and the driver's wait for a
+/// pass to finish starts only once the last of it is accepted.
+const ARC_TOLERANCE_MM: f64 = 0.05;
 
 /// GRBL's modal state for the words LightBurn uses.
 #[derive(Clone, Debug)]
@@ -385,7 +387,8 @@ mod tests {
     #[test]
     fn full_circle_ends_where_it_started_and_stays_on_the_radius() {
         let (_, s) = run(&["G0 X10 Y0", "M3 S1000", "G2 X10 Y0 I-10 J0 F600"]);
-        assert!(s.len() > 40, "linearised finely: {}", s.len());
+        // r = 10 at 0.05 mm: 2·acos(1 − 0.005) ≈ 0.2 rad a chord, so 32 chords and the rapid.
+        assert_eq!(s.len(), 33, "linearised to the tolerance: {}", s.len());
         assert_eq!(s.last().unwrap().to, p(10.0, 0.0));
         for seg in &s[1..] {
             let r = (seg.to.x.powi(2) + seg.to.y.powi(2)).sqrt();
@@ -400,6 +403,29 @@ mod tests {
         assert!(s.iter().all(|seg| seg.to.x >= -1e-9 && seg.to.y <= 1e-9), "stayed in the fourth quadrant");
         let (_, s) = run(&["G0 X10 Y0", "G3 X0 Y-10 I-10 J0"]);
         assert!(s.iter().any(|seg| seg.to.x < -5.0), "counter-clockwise went the long way round");
+    }
+
+    #[test]
+    fn arcs_in_relative_mode_end_relative_to_the_start() {
+        // From (10,10), X10 Y10 in G91 is (20,20); I10 is always from the start, in any mode.
+        let (it, s) = run(&["G0 X10 Y10", "G91 M3 S500 G3 X10 Y10 I10 J0 F600"]);
+        assert_eq!(s.last().unwrap().to, p(20.0, 20.0));
+        assert_eq!(it.position(), p(20.0, 20.0));
+        for seg in &s[1..] {
+            let r = ((seg.to.x - 20.0).powi(2) + (seg.to.y - 10.0).powi(2)).sqrt();
+            assert!((r - 10.0).abs() < 1e-9, "on the circle about (20,10): {:?}", seg.to);
+        }
+    }
+
+    #[test]
+    fn arcs_in_inches_scale_the_end_and_the_centre() {
+        let (it, s) = run(&["G20 G0 X1 Y0", "M3 S500 G2 X0 Y-1 I-1 J0 F10"]);
+        assert_eq!(it.position(), p(0.0, -25.4));
+        for seg in &s[1..] {
+            let r = (seg.to.x.powi(2) + seg.to.y.powi(2)).sqrt();
+            assert!((r - 25.4).abs() < 1e-9, "radius 1 in is 25.4 mm: {:?}", seg.to);
+        }
+        assert_eq!(s[1].laser.unwrap().feed, 254.0, "F is inches/min too");
     }
 
     #[test]
