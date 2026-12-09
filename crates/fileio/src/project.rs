@@ -243,10 +243,10 @@ fn refuse_overwriting_a_newer_project(path: &Path) -> Result<(), IoError> {
 ///   to need only one segment (`0x30304b50`, the bytes `PK00`).
 /// - The **end-of-central-directory record**, which the format puts within its own 22 bytes plus
 ///   a `.ZIP file comment` of at most 64 KiB of the end. That is the *format's* bound, not the
-///   pinned `zip 2.4.2`'s, which scans the whole file for the record; a conforming window is the
+///   `zip` crate's, which has scanned the whole file for the record; a conforming window is the
 ///   narrower question on purpose. It is what still identifies an archive whose front has been
-///   clobbered — four damaged bytes there stop `ZipArchive::new` from finding anything (it
-///   reports "Could not find EOCD") while leaving `manifest.json` fully recoverable.
+///   clobbered — four damaged bytes there stopped zip 2's `ZipArchive::new` from finding anything
+///   (it reported "Could not find EOCD") while leaving `manifest.json` fully recoverable.
 ///
 /// `[doc: PKWARE .ZIP File Format Specification 6.3.10,
 /// https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT, §4.3.7 local file header,
@@ -552,10 +552,11 @@ mod tests {
         assert_eq!(load_project(&path).unwrap(), doc);
     }
 
-    /// Overwriting the local file header signature stops `zip` from finding anything — it reports
-    /// "Could not find EOCD" even though the central directory and `manifest.json` are intact —
-    /// so the leading signature alone cannot decide whether there is a project here. The
-    /// end-of-central-directory record at the other end still says there is.
+    /// Overwriting the local file header signature leaves the central directory intact, but no
+    /// `zip` version reads the manifest past it: zip 2 reported "Could not find EOCD", zip 9 opens
+    /// the archive and then rejects the member's local header. So the leading signature alone
+    /// cannot decide whether there is a project here. The end-of-central-directory record at the
+    /// other end still says there is.
     ///
     /// `[doc: PKWARE .ZIP File Format Specification 6.3.10,
     /// https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT, §4.3.7 local file header,
@@ -568,8 +569,14 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[..4].copy_from_slice(b"XY\0\0");
         std::fs::write(&path, &bytes).unwrap();
-        assert!(zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).is_err(),
-            "premise: the archive no longer opens");
+        // zip 2 failed to open the archive at all; zip 9 opens it from the trailer and then fails
+        // on the member's local header. Either way nothing can read the manifest, which is the
+        // premise — and the refusal has to hold through both of the guard's arms.
+        let unreadable = match zip::ZipArchive::new(std::fs::File::open(&path).unwrap()) {
+            Err(_) => true,
+            Ok(mut zip) => zip.by_name("manifest.json").is_err(),
+        };
+        assert!(unreadable, "premise: the manifest can no longer be read");
         let before = std::fs::read(&path).unwrap();
 
         assert!(matches!(save_project(&path, &document::Document::new()), Err(IoError::Io(_))));
@@ -656,7 +663,7 @@ mod tests {
         let path = dir.path().join("corrupt.cut");
         stored_current_project(&path);
         let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-        let at = archive.by_name("manifest.json").unwrap().data_start() as usize;
+        let at = archive.by_name("manifest.json").unwrap().data_start().expect("data start") as usize;
         drop(archive);
         let mut bytes = std::fs::read(&path).unwrap();
         // Inside the stored JSON, so the member still reads back byte-for-byte — just not the
