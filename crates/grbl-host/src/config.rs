@@ -113,4 +113,15 @@ mod tests {
         assert!(Config::parse("lisen = \"x\"").is_err(), "a misspelt key is not silently a default");
         assert!(Config::parse("s_max = 0").is_err());
     }
+
+    /// The commented file `install.sh` puts in /etc must parse, and say what the defaults are.
+    #[test]
+    fn the_shipped_config_is_the_defaults() {
+        let c = Config::parse(include_str!("../pi/grbld.toml")).unwrap();
+        let d = Config::default();
+        assert_eq!((c.listen, c.machine, c.device), (d.listen, d.machine, d.device));
+        assert_eq!((c.s_threshold, c.s_max, c.quiet_timeout_ms), (d.s_threshold, d.s_max, d.quiet_timeout_ms));
+        assert_eq!((c.y_axis, c.y_flip_height_mm, c.tool), (d.y_axis, d.y_flip_height_mm, d.tool));
+        assert_eq!(c.speed_mm_per_min_per_level, d.speed_mm_per_min_per_level);
+    }
 }

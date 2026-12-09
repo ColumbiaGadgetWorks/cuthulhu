@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=cuthulhu GRBL listener (LightBurn sends to the cutter as to a GRBL laser)
+After=network-online.target
+Wants=network-online.target
+# Only one process can hold the cutter's USB interface.
+Conflicts=cuthulhu-web.service
+
+[Service]
+User=cuthulhu
+Group=cuthulhu
+ExecStart=/usr/local/bin/cuthulhu-grbld --config /etc/cuthulhu/grbld.toml
+# Port 23 is below 1024; this is the one privilege the service account gets.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# cuthulhu-grbld configuration. Every key is optional; these are the defaults.
+# See docs/lightburn.md for what each one means in LightBurn.
+
+# Where LightBurn connects (Devices > GRBL > Ethernet/TCP, port 23).
+listen = "0.0.0.0:23"
+
+# The cutter: "cameo1" (original Cameo) or "cameo5" (Cameo 5 Alpha).
+machine = "cameo1"
+# One cutter's instance id (usb:sn:...) if several of that machine are plugged in; empty takes
+# the first one found.
+device = ""
+
+# S below this never cuts, so LightBurn's low-power framing and Fire button cannot lower the blade.
+s_threshold = 20
+# Reported as $30. S = s_max is the machine's highest force (33).
+s_max = 1000
+
+# Milliseconds without a new line before a job without M2 at its end is cut.
+quiet_timeout_ms = 1500
+
+# "down": LightBurn origin top-left, Y used as sent. "up": origin front-left, Y flipped
+# against y_flip_height_mm (the length of the media LightBurn's bed is set to).
+y_axis = "down"
+y_flip_height_mm = 300
+
+# Feed (mm/min) per step of the cutter's speed setting (1..10 on the Cameo 1).
+speed_mm_per_min_per_level = 600
+
+# "blade" or "pen" (a pen gets no blade-offset correction at corners).
+tool = "blade"
