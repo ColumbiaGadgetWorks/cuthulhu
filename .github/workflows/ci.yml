@@ -19,6 +19,10 @@ on:
 # have quietly cost the very results this arrangement exists to keep: a group admits one running
 # and one *pending* run, so three merges in quick succession would see the middle one cancelled
 # while still queued, and the commit that broke `main` could be the one with no result at all.
+# Read-only token: this workflow only reads the code.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
