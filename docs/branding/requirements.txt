@@ -23,5 +23,5 @@
 #
 # Treat regeneration as visual, not byte-exact: review preview-sizes.png rather
 # than trusting an empty diff. See "Regenerating" in README.md.
-Pillow==12.3.0
+Pillow==13.0.0
 CairoSVG==2.9.1
