@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "grbl-host"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "cuthulhu-grbld"
+path = "src/bin/cuthulhu-grbld.rs"
+
+[dependencies]
+cutplan = { path = "../cutplan" }
+document = { path = "../document" }
+driver-core = { path = "../driver-core" }
+driver-registry = { path = "../driver-registry" }
+geometry = { path = "../geometry" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

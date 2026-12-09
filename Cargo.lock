@@ -1694,6 +1694,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "grbl-host"
+version = "0.1.0"
+dependencies = [
+ "cutplan",
+ "document",
+ "driver-core",
+ "driver-registry",
+ "geometry",
+ "serde",
+ "tempfile",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "gtk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
