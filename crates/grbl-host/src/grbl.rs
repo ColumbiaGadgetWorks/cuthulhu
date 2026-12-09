@@ -37,7 +37,14 @@ pub struct Reported {
 pub struct Program {
     pub segments: Vec<Segment>,
     pub generation: u64,
+    /// Ended by the quiet timeout rather than `M2`/`M30`, which the operator is told: a stream
+    /// that stalled is cut as far as it got.
+    pub timed_out: bool,
 }
+
+/// A client heard from this recently is still connected and polling; LightBurn sends `?` several
+/// times a second.
+const CLIENT_ALIVE: Duration = Duration::from_secs(2);
 
 pub struct Controller {
     pub interp: Interpreter,
@@ -46,6 +53,8 @@ pub struct Controller {
     /// The program still being received.
     buffer: Vec<Segment>,
     last_line: Instant,
+    /// The last byte of any kind from the client, `?` polls included.
+    last_heard: Instant,
     /// Programs received in full, waiting for the cutter.
     ready: VecDeque<Program>,
     /// A program is with the cutter.
@@ -54,6 +63,9 @@ pub struct Controller {
     pub alarm: Option<String>,
     /// Bumped by every soft reset, so a running cut can tell it has been told to stop.
     pub generation: u64,
+    /// Bumped by every new connection, so a replaced client's reader can tell its lines no
+    /// longer belong to the program being received.
+    pub session: u64,
 }
 
 impl Controller {
@@ -64,11 +76,13 @@ impl Controller {
             quiet,
             buffer: Vec::new(),
             last_line: Instant::now(),
+            last_heard: Instant::now(),
             ready: VecDeque::new(),
             cutting: false,
             hold: false,
             alarm: None,
             generation: 0,
+            session: 0,
         }
     }
 
@@ -108,15 +122,34 @@ impl Controller {
     }
 
     /// A new client: GRBL prints its banner as if just reset, but a cut already running belongs
-    /// to the cutter, not the connection, so it is left alone.
-    pub fn on_connect(&mut self) {
+    /// to the cutter, not the connection, so it is left alone. A program still arriving from the
+    /// client before is not: its tail is never coming. Returns the new session.
+    pub fn on_connect(&mut self) -> u64 {
+        self.session += 1;
+        self.drop_unfinished();
+        self.session
+    }
+
+    /// The client of `session` has gone. Only programs that ended are cut, so what it was still
+    /// sending is dropped: the Cameo feeds the media out after a cut, and the rest of a split job
+    /// would land on fresh media. A session already replaced has nothing left here to drop.
+    pub fn on_disconnect(&mut self, session: u64) {
+        if session == self.session {
+            self.drop_unfinished();
+        }
+    }
+
+    fn drop_unfinished(&mut self) {
+        self.buffer.clear();
         self.interp.reset_modal();
+        if !self.busy() { self.hold = false; }
     }
 
     /// The response lines for one received line, the last always `ok` or `error:N`.
     pub fn line(&mut self, line: &str, now: Instant) -> Vec<String> {
         let line = line.trim();
         self.last_line = now;
+        self.last_heard = now;
         let mut out = Vec::new();
         let result = if line.starts_with('$') {
             self.system(line, &mut out)
@@ -128,7 +161,7 @@ impl Controller {
             match self.interp.execute(line) {
                 Ok(done) => {
                     self.buffer.extend(done.segments);
-                    if done.program_end { self.finish_program(); }
+                    if done.program_end { self.finish_program(false); }
                     Ok(())
                 }
                 Err(e) => Err(e.code()),
@@ -141,21 +174,35 @@ impl Controller {
         out
     }
 
-    fn finish_program(&mut self) {
+    fn finish_program(&mut self, timed_out: bool) {
         if !self.buffer.is_empty() {
             let segments = std::mem::take(&mut self.buffer);
-            self.ready.push_back(Program { segments, generation: self.generation });
+            self.ready.push_back(Program { segments, generation: self.generation, timed_out });
         }
     }
 
+    /// The client sent something: a line or a real-time byte such as LightBurn's `?` poll.
+    pub fn heard(&mut self, now: Instant) {
+        self.last_heard = now;
+    }
+
     /// The next program to cut, if the cutter is free to take one: a program ended by `M2`/`M30`,
-    /// or one that has gone quiet for the configured timeout. Marks the controller cutting.
+    /// or — the fallback for a sender that never ends its programs — one that has gone quiet for
+    /// the configured timeout. Marks the controller cutting.
     pub fn take_program(&mut self, now: Instant) -> Option<Program> {
         if self.cutting || self.hold || self.alarm.is_some() {
             return None;
         }
-        if self.ready.is_empty() && !self.buffer.is_empty() && now.duration_since(self.last_line) >= self.quiet {
-            self.finish_program();
+        // Only while the client is still polling: a client that went silent altogether (a laptop
+        // asleep, Wi-Fi gone) has most likely not finished sending, and its half program is
+        // dropped when its connection is closed rather than cut here.
+        if self.ready.is_empty()
+            && !self.buffer.is_empty()
+            && now.duration_since(self.last_line) >= self.quiet
+            && self.last_heard > self.last_line
+            && now.duration_since(self.last_heard) < CLIENT_ALIVE
+        {
+            self.finish_program(true);
         }
         let program = self.ready.pop_front()?;
         self.cutting = true;
@@ -163,14 +210,15 @@ impl Controller {
     }
 
     /// The runner is done with a program; `Err` is the reason it was refused or failed, which
-    /// puts the controller in Alarm and drops what was queued behind it.
+    /// puts the controller in Alarm and drops what was queued behind it. A hold ends with the
+    /// program it held: left set, the next job would wait silently while status said Idle.
     pub fn program_done(&mut self, result: Result<(), String>) {
         self.cutting = false;
+        self.hold = false;
         if let Err(reason) = result {
             self.alarm = Some(reason);
             self.buffer.clear();
             self.ready.clear();
-            self.hold = false;
         }
     }
 
@@ -266,7 +314,9 @@ mod tests {
         c.line("M3 S500 G1 X10 F600", t);
         assert!(c.status_report().starts_with("<Run|"));
         assert_eq!(c.take_program(t), None, "still arriving");
-        assert!(c.take_program(t + Duration::from_millis(150)).is_some(), "went quiet");
+        c.heard(t + Duration::from_millis(150));
+        let p = c.take_program(t + Duration::from_millis(150)).expect("went quiet, still polling");
+        assert!(p.timed_out, "the runner says it was cut on the fallback");
         assert_eq!(c.take_program(t + Duration::from_secs(9)), None, "the cutter is busy");
         c.program_done(Ok(()));
         assert!(c.status_report().starts_with("<Idle|"));
@@ -275,6 +325,67 @@ mod tests {
         c.line("M2", t);
         let p = c.take_program(t).expect("M2 ends it without waiting");
         assert_eq!(p.segments.len(), 1);
+        assert!(!p.timed_out);
+    }
+
+    #[test]
+    fn a_client_gone_mid_program_leaves_nothing_to_cut() {
+        let mut c = ctl();
+        let t = Instant::now();
+        let first = c.on_connect();
+        c.line("M3 S500 G1 X10 F600", t);
+        c.on_disconnect(first);
+        assert_eq!(c.take_program(t + Duration::from_secs(60)), None, "the half program was dropped");
+        assert!(c.status_report().starts_with("<Idle|"));
+
+        // A replacing connection drops the old client's half program too, and the old reader's
+        // late disconnect does not touch the new one's.
+        let old = c.on_connect();
+        c.line("M3 S500 G1 X10 F600", t);
+        let new = c.on_connect();
+        c.on_disconnect(old);
+        c.line("M3 S500 G1 X20 F600", t);
+        c.line("M2", t);
+        let p = c.take_program(t).unwrap();
+        assert_eq!(p.segments.len(), 1, "only the new client's program");
+        c.on_disconnect(new);
+    }
+
+    #[test]
+    fn a_client_silent_altogether_is_not_cut_on_the_quiet_timeout() {
+        let mut c = ctl();
+        let t = Instant::now();
+        c.line("M3 S500 G1 X10 F600", t);
+        assert_eq!(c.take_program(t + Duration::from_millis(500)), None, "no polls since its last line: just gone");
+        c.heard(t + Duration::from_secs(5));
+        assert!(c.take_program(t + Duration::from_secs(5)).is_some(), "polling but sending nothing: cut");
+    }
+
+    #[test]
+    fn an_ended_program_survives_its_client() {
+        let mut c = ctl();
+        let t = Instant::now();
+        let s = c.on_connect();
+        c.line("M3 S500 G1 X10 F600", t);
+        c.line("M2", t);
+        c.on_disconnect(s);
+        assert!(c.take_program(t).is_some());
+    }
+
+    #[test]
+    fn a_hold_ends_with_the_program_it_held() {
+        let mut c = ctl();
+        let t = Instant::now();
+        c.line("M3 S500 G1 X10 F600", t);
+        c.line("M2", t);
+        c.take_program(t).unwrap();
+        c.feed_hold();
+        assert!(c.status_report().starts_with("<Hold:0|"));
+        c.program_done(Ok(()));
+        assert!(c.status_report().starts_with("<Idle|"));
+        c.line("G1 X20", t);
+        c.line("M2", t);
+        assert!(c.take_program(t).is_some(), "the next job is not held by the last one's pause");
     }
 
     #[test]

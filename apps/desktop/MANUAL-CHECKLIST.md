@@ -190,6 +190,17 @@ Source-derived from inkscape-silhouette `Graphtec.py` L1535-1614 and `render_sil
 - [ ] After a registered job, an unregistered job on fresh media still starts from the media origin
       (the regmark mode does not persist).
 
+## LightBurn via `cuthulhu-grbld` (Cameo 1) — fork only, not yet verified
+
+See `docs/lightburn.md`, "First cut on new hardware".
+
+- [ ] LightBurn (GRBL, Ethernet/TCP, port 23) connects and shows Idle.
+- [ ] Origin top-left: a 20 mm square near LightBurn's top-left cuts near the media's top-left, not mirrored, 20 mm across.
+- [ ] Power → force and speed → speed level give a clean vinyl cut at the documented values.
+- [ ] Stop (Ctrl-X) during a long layer stops the cutter, or the daemon reports it could not confirm.
+- [ ] A layer longer than a minute completes without a completion timeout.
+- [ ] Unplugging the laptop's network mid-send cuts nothing; reconnecting works without restarting the daemon.
+
 ## Simple (LightBurn-style) shell — fork only, not yet verified in the real app
 
 Covered headless by vitest (`src/simple/*.test.ts`) and the e2e fake. These boxes are for the real

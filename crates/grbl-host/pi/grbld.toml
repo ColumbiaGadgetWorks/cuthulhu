@@ -16,8 +16,19 @@ s_threshold = 20
 # Reported as $30. S = s_max is the machine's highest force (33).
 s_max = 1000
 
-# Milliseconds without a new line before a job without M2 at its end is cut.
-quiet_timeout_ms = 1500
+# A job ends with M2/M30, which LightBurn always sends. Only a job that never does is cut once
+# nothing new has arrived for this many milliseconds while the client keeps polling; a client
+# that goes silent altogether has its unfinished job dropped instead. At least 2000.
+quiet_timeout_ms = 10000
+
+# Milliseconds of silence before the client is taken to be gone and disconnected (LightBurn polls
+# several times a second), and before a new connection may replace it.
+client_timeout_ms = 30000
+stale_client_ms = 5000
+
+# Who may connect: addresses or networks, e.g. ["192.168.1.0/24"]. Empty allows anyone who can
+# reach the port, and anyone who connects can move the blade. See docs/lightburn.md.
+allow = []
 
 # "down": LightBurn origin top-left, Y used as sent. "up": origin front-left, Y flipped
 # against y_flip_height_mm (the length of the media LightBurn's bed is set to).

@@ -19,8 +19,17 @@ use grbl_host::server::Daemon;
 const FIXTURE: &str = include_str!("fixtures/square-and-circle.gc");
 const RX_BUFFER: usize = 128;
 
+fn test_config() -> Config {
+    // Shorter than `Config::parse` allows, which is the point: the tests built from this one
+    // would otherwise wait out the production timeouts.
+    Config { listen: "127.0.0.1:0".into(), quiet_timeout_ms: 300, ..Config::default() }
+}
+
 fn start(factory: Arc<dyn DeviceBackendFactory>) -> SocketAddr {
-    let config = Config { listen: "127.0.0.1:0".into(), quiet_timeout_ms: 300, ..Config::default() };
+    start_with(test_config(), factory)
+}
+
+fn start_with(config: Config, factory: Arc<dyn DeviceBackendFactory>) -> SocketAddr {
     let daemon = Daemon::bind(&config, factory).unwrap();
     let addr = daemon.local_addr();
     thread::spawn(move || daemon.serve());
@@ -260,15 +269,145 @@ fn soft_reset_stops_a_running_cut_and_drops_what_was_buffered() {
     c.stream("M3 S800\nG1 X50 F3000");
     c.stream.write_all(&[0x18]).unwrap();
     c.expect_banner();
-    c.wait_for("Idle");
+    // This cutter never reports itself at rest, so the stop is unconfirmed: the daemon stays in
+    // Alarm rather than reopening the cutter on its own.
+    c.wait_for("Alarm");
+    assert!(c.log.iter().any(|l| l.contains("not seen to come to rest")), "{:?}", c.log);
     let before = written.lock().unwrap().len();
     thread::sleep(Duration::from_millis(600)); // past the quiet timeout
     assert_eq!(written.lock().unwrap().len(), before, "the buffered program was dropped, not cut");
     assert!(!commands(&written.lock().unwrap()).contains(&"SO0".to_string()), "the session never closed normally");
+    assert_eq!(c.send("G0 X1"), vec!["error:9"], "locked until the operator unlocks");
 
-    // The cutter is usable again: the next program reopens it and cuts.
+    // Unlocked, the cutter is usable again: the next program reopens it and cuts.
     done.store(true, Ordering::SeqCst);
+    assert_eq!(c.send("$X"), vec!["[MSG:Caution: Unlocked]", "ok"]);
     c.stream("M3 S800\nG1 X30 Y10 F3000\nM2");
     c.wait_for("Idle");
     assert!(commands(&written.lock().unwrap()).contains(&"SO0".to_string()), "{:?}", c.log);
+}
+
+fn slow_cutter() -> (Arc<SlowCutter>, Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>) {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    (Arc::new(SlowCutter { written: written.clone(), done: done.clone() }), written, done)
+}
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_pause_holds_the_next_layer_until_resumed() {
+    let (cutter, written, done) = slow_cutter();
+    let addr = start(cutter);
+    let mut c = Client::connect(addr);
+    let has = |cmd: &str| commands(&written.lock().unwrap()).iter().any(|x| x == cmd);
+
+    // Two layers: force 26 at speed 5, then force 10 at speed 2.
+    c.stream("G90\nM3 S800\nG1 X10 Y10 F3000\nX20\nS300 F1200 X30\nM5\nM2");
+    wait_until("the first layer is sent", || has("FX26"));
+    c.stream.write_all(b"!").unwrap();
+    assert!(c.status().starts_with("<Hold:0|"));
+
+    done.store(true, Ordering::SeqCst); // the first layer finishes
+    thread::sleep(Duration::from_millis(800));
+    assert!(!has("FX10"), "the second layer waits for resume");
+    assert!(c.status().starts_with("<Hold:0|"), "status says held, not idle");
+
+    c.stream.write_all(b"~").unwrap();
+    c.wait_for("Idle");
+    assert!(has("FX10") && has("SO0"), "resumed and finished");
+
+    // The pause ended with the job: the next one runs without a resume.
+    let before = written.lock().unwrap().len();
+    c.stream("M3 S800\nG1 X40 F3000\nM2");
+    c.wait_for("Idle");
+    assert!(written.lock().unwrap().len() > before);
+}
+
+#[test]
+fn a_job_without_m2_is_cut_on_the_quiet_timeout_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("cut.bin");
+    let addr = start(Arc::new(FileFactory::new("cameo1", &out).unwrap()));
+    let mut c = Client::connect(addr);
+    c.stream("G90\nM3 S800\nG1 X10 Y10 F3000\nX20\nM5");
+    // Still polling, as LightBurn does: the fallback only fires for a client that is there.
+    wait_until("the fallback cut", || { c.status(); !std::fs::read(&out).unwrap().is_empty() });
+    c.wait_for("Idle");
+    assert!(c.log.iter().any(|l| l.starts_with("[MSG:") && l.contains("did not end with M2")), "{:?}", c.log);
+}
+
+#[test]
+fn a_client_gone_mid_job_gets_nothing_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("cut.bin");
+    let addr = start(Arc::new(FileFactory::new("cameo1", &out).unwrap()));
+    let mut c = Client::connect(addr);
+    c.stream("G90\nM3 S800\nG1 X10 Y10 F3000\nX20");
+    c.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(c);
+    thread::sleep(Duration::from_millis(800)); // well past the quiet timeout
+    let mut c = Client::connect(addr);
+    c.wait_for("Idle");
+    assert!(std::fs::read(&out).unwrap().is_empty(), "half a job is never cut");
+}
+
+#[test]
+fn a_silent_client_is_replaced_by_a_new_connection_and_its_half_job_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("cut.bin");
+    let config = Config { stale_client_ms: 500, ..test_config() };
+    let addr = start_with(config, Arc::new(FileFactory::new("cameo1", &out).unwrap()));
+    let mut first = Client::connect(addr);
+    first.stream("G90\nM3 S800\nG1 X10 Y10 F3000\nX20");
+    thread::sleep(Duration::from_millis(700)); // silent: a laptop asleep
+
+    let mut second = Client::connect(addr);
+    let mut rest = String::new();
+    let n = first.reader.read_line(&mut rest).expect("the old connection is closed, not left hanging");
+    assert_eq!(n, 0, "closed: {rest:?}");
+    second.wait_for("Idle");
+    thread::sleep(Duration::from_millis(500));
+    assert!(std::fs::read(&out).unwrap().is_empty(), "the replaced client's half job was dropped");
+
+    // And the new one is a working client.
+    assert!(second.stream("M3 S800\nG1 X10 Y10 F3000\nX20\nM2").iter().all(|a| a == "ok"));
+    second.wait_for("Idle");
+    assert!(!std::fs::read(&out).unwrap().is_empty());
+}
+
+#[test]
+fn a_client_silent_past_the_timeout_is_disconnected() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { client_timeout_ms: 500, ..test_config() };
+    let addr = start_with(config, Arc::new(FileFactory::new("cameo1", &dir.path().join("cut.bin")).unwrap()));
+    let mut c = Client::connect(addr);
+    let started = Instant::now();
+    let mut rest = String::new();
+    assert_eq!(c.reader.read_line(&mut rest).unwrap(), 0, "closed by the daemon: {rest:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The slot is free again: a new client is accepted at once.
+    Client::connect(addr).wait_for("Idle");
+}
+
+#[test]
+fn a_client_outside_the_allow_list_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { allow: vec!["192.0.2.0/24".into()], ..test_config() };
+    let addr = start_with(config, Arc::new(FileFactory::new("cameo1", &dir.path().join("cut.bin")).unwrap()));
+    let refused = TcpStream::connect(addr).unwrap();
+    refused.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut lines = BufReader::new(refused).lines();
+    assert!(lines.next().unwrap().unwrap().contains("does not accept connections from this address"));
+    assert!(lines.next().is_none(), "then closed");
+
+    let config = Config { allow: vec!["127.0.0.1".into()], ..test_config() };
+    let addr = start_with(config, Arc::new(FileFactory::new("cameo1", &dir.path().join("cut2.bin")).unwrap()));
+    Client::connect(addr).wait_for("Idle");
 }
