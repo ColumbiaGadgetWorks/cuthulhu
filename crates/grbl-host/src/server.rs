@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -189,7 +189,7 @@ struct Runner {
     factory: Arc<dyn DeviceBackendFactory>,
     /// Spawned on the first program rather than at start, so the daemon comes up with no cutter
     /// plugged in and finds it when there is work.
-    manager: Option<DeviceManager>,
+    manager: Option<Arc<DeviceManager>>,
     machine: String,
     device: String,
     profile: MachineProfile,
@@ -232,34 +232,54 @@ impl Runner {
         let shared = self.shared.clone();
         let operator_confirms = self.caps.needs_operator_pass_confirm;
         let manager = self.connected()?;
-        manager.cut(plan.cut_passes()).map_err(|e| format!("Not cut: {e}"))?;
+        // `DeviceManager::cut` returns only once the first pass has been sent and the machine
+        // has answered that it finished, which on a long pass is minutes. Called here, it would
+        // leave nothing watching for Ctrl-X until then; on its own thread, this loop can cancel
+        // through `cancel`, which is built to be called while `cut` is still inside the worker.
+        let (tx, submitted_rx) = mpsc::channel();
+        let (m, passes) = (manager.clone(), plan.cut_passes());
+        thread::spawn(move || { let _ = tx.send(m.cut(passes)); });
+        let mut submitted = false;
         let mut cancelled = false;
         loop {
             let (generation, hold) = {
                 let ctl = shared.ctl.lock().unwrap();
                 (ctl.generation, ctl.hold)
             };
-            if generation != program.generation && !cancelled {
+            let reset = generation != program.generation;
+            let st = manager.status();
+            // Only once the job is running: a cancel sent before the worker has picked the job up
+            // could land on nothing, and the cut would then run to the end.
+            if reset && !cancelled && st.actions.cancel {
                 manager.cancel();
                 cancelled = true;
             }
-            let st = manager.status();
+            if !submitted {
+                match submitted_rx.try_recv() {
+                    Ok(Ok(_)) => submitted = true,
+                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) if reset => return Ok(()),
+                    Ok(Err(e)) => return Err(format!("Not cut: {e}")),
+                    Err(mpsc::TryRecvError::Disconnected) => return Err("Cut failed: the cutter stopped answering".into()),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
             match st.phase {
                 // A pass boundary is the one place a Silhouette can be held: its bytes are in the
                 // machine's buffer once sent. Resumed here rather than waiting for an operator,
                 // because each pass is a LightBurn layer on the same media, not a colour swap.
-                Phase::AwaitingColorSwap if !hold && !cancelled && st.actions.resume => {
+                Phase::AwaitingColorSwap if !hold && !reset && st.actions.resume => {
                     let _ = manager.resume();
                 }
                 // A machine that cannot be polled (a Puma) waits for a person to say a pass is
                 // done; with nobody at a dialog, the program going on is that word.
-                Phase::AwaitingConfirmation if operator_confirms && !hold && !cancelled && st.actions.confirm => {
+                Phase::AwaitingConfirmation if operator_confirms && !hold && !reset && st.actions.confirm => {
                     let _ = manager.confirm_pass_done();
                 }
-                // `cut` returns once the job reaches its first stop, so an Idle here is this job
-                // over, completed or cancelled alike.
-                Phase::Idle => return Ok(()),
-                Phase::Failed | Phase::Disconnected => {
+                // Before `cut` has returned, Idle may be the moment before the worker took the
+                // job; after, it is this job over, completed or cancelled alike.
+                Phase::Idle if submitted => return Ok(()),
+                Phase::Failed | Phase::Disconnected if submitted => {
+                    if reset { return Ok(()); }
                     let why = st.error.map(|e| e.to_string()).unwrap_or_else(|| "the cutter disconnected".into());
                     return Err(format!("Cut failed: {why}"));
                 }
@@ -272,8 +292,8 @@ impl Runner {
     /// The device manager, connected to the configured cutter and ready for a job. A manager that
     /// cannot take one — after a failure, or a cancel whose stop was never confirmed — is
     /// re-opened, as the Cut Host's reconnect does.
-    fn connected(&mut self) -> Result<&DeviceManager, String> {
-        let manager = self.manager.get_or_insert_with(|| DeviceManager::spawn(self.factory.clone()).0);
+    fn connected(&mut self) -> Result<Arc<DeviceManager>, String> {
+        let manager = self.manager.get_or_insert_with(|| Arc::new(DeviceManager::spawn(self.factory.clone()).0)).clone();
         let st = manager.status();
         if st.phase == Phase::Idle && st.actions.cut {
             return Ok(manager);

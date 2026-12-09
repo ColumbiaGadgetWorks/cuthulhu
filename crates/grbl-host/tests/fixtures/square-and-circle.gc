@@ -1,0 +1,31 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Shaped like what LightBurn 1.7 sends a GRBL device in Line mode, origin top-left:
+; a 50 mm square on one layer and a 40 mm circle on another, then the return to origin.
+; LightBurn 1.7.04
+; GRBL device profile, absolute coords
+; Bounds: X10 Y10 to X110 Y60
+G00 G17 G40 G21 G54
+G90
+M4
+; Cut @ 50 mm/sec, 80% power
+M9
+G0 X10Y10
+; Layer C00
+G1 X60F3000S800
+G1 Y60
+G1 X10
+G1 Y10
+M9
+G1 S0
+; Cut @ 20 mm/sec, 30% power
+M9
+G0 X110Y35
+; Layer C01
+G2 X110Y35I-20J0F1200S300
+M9
+G1 S0
+M5
+G90
+; return to user-defined finish pos
+G0 X0 Y0
+M2
