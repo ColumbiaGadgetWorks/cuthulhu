@@ -32,7 +32,7 @@ pub struct Ctx {
 pub type Reply = Result<Value, Value>;
 
 fn ipc_err(code: &str, message: impl Into<String>) -> Value {
-    serde_json::to_value(IpcError { code: code.into(), message: message.into() }).unwrap_or(Value::Null)
+    serde_json::to_value(IpcError::new(code, message)).unwrap_or(Value::Null)
 }
 
 /// One argument, by its JavaScript name. Absent reads as null, which an `Option` accepts and
@@ -94,7 +94,6 @@ pub fn dispatch(ctx: &Ctx, cmd: &str, a: &Value) -> Reply {
         "boolean_op" => s(st().boolean_op(arg(a, "ids")?, arg(a, "op")?)),
         "add_text" => s(st().add_text(arg(a, "parent")?, arg(a, "family")?, arg(a, "sizeMm")?, arg(a, "text")?)),
         "offset_shapes" => s(st().offset_shapes(arg(a, "ids")?, arg(a, "distanceMm")?, arg(a, "union")?, arg(a, "join")?)),
-        "weed_box" => s(st().weed_box(arg(a, "ids")?, arg(a, "marginMm")?, arg(a, "lineSpacingMm")?)),
         "array_copies" => s(st().array_copies(arg(a, "ids")?, arg(a, "cols")?, arg(a, "rows")?, arg(a, "gapXMm")?, arg(a, "gapYMm")?)),
         "update_text" => s(st().update_text(arg(a, "id")?, arg(a, "family")?, arg(a, "sizeMm")?, arg(a, "text")?)),
         "convert_to_path" => s(st().convert_to_path(arg(a, "ids")?)),
@@ -108,6 +107,10 @@ pub fn dispatch(ctx: &Ctx, cmd: &str, a: &Value) -> Reply {
         "set_mirror" => ok(st().set_mirror(arg(a, "on")?)),
         "set_media" => s(st().set_media(arg(a, "wMm")?, arg(a, "hMm")?).map(|_| ())),
         "set_material_preset" => s(st().set_material_preset(arg(a, "ids")?, arg(a, "value")?)),
+        "history" => {
+            let app = st();
+            Ok(json_value(&[("can_undo", app.can_undo()), ("can_redo", app.can_redo())]))
+        }
         "undo" => ok(st().undo()),
         "redo" => ok(st().redo()),
         "import_svg" => s(st().import_svg(arg(a, "bytes")?, arg(a, "parent")?)),
@@ -136,14 +139,19 @@ pub fn dispatch(ctx: &Ctx, cmd: &str, a: &Value) -> Reply {
         "list_devices" => ok(ctx.dev.list_devices()),
         "connect_device" => i(ctx.dev.connect(arg(a, "info")?)),
         "disconnect_device" => i(ctx.dev.disconnect()),
-        "reconnect_device" => i(ctx.dev.reconnect()),
-        "get_device_state" => ok(ctx.dev.status()),
-        "get_connected_device" => ok(ctx.dev.connected.lock().unwrap().clone()),
-        "plan_cut" => i(desktop::device::plan_cut_response(&st().editor.doc, arg(a, "grouping")?)),
+        "reconnect_device" => i(ctx.dev.reconnect_addressed(arg(a, "host")?, arg(a, "instanceId")?)),
+        "get_device_state" => i(ctx.dev.status_of(arg(a, "host")?, arg(a, "instanceId")?)),
+        "cutter_statuses" => ok(ctx.dev.cutter_statuses()),
+        "get_connected_device" => ok(ctx.dev.connected.lock().clone()),
+        "plan_cut" => {
+            let weed: Option<cutplan::weed::WeedOptions> = arg(a, "weed")?;
+            i(desktop::device::plan_cut_response(&st().editor.doc, arg(a, "grouping")?, weed.as_ref()))
+        }
         "travel_for_order" => {
             let rev: String = arg(a, "docRevision")?;
             let passes: Vec<TravelPassDto> = arg(a, "passes")?;
-            i(desktop::device::travel_for_order(&st().editor.doc, &rev, arg(a, "grouping")?, &passes))
+            let weed: Option<cutplan::weed::WeedOptions> = arg(a, "weed")?;
+            i(desktop::device::travel_for_order(&st().editor.doc, &rev, arg(a, "grouping")?, weed.as_ref(), &passes))
         }
         "cut" => {
             let request: CutRequest = arg(a, "request")?;
@@ -156,9 +164,9 @@ pub fn dispatch(ctx: &Ctx, cmd: &str, a: &Value) -> Reply {
             i(prepared.and_then(|(planned_for, passes, usage)| ctx.dev.execute_logged_cut(planned_for, passes, Some(usage))))
         }
         "test_cut" => test_cut(ctx, a),
-        "cancel_cut" => i(ctx.dev.cancel()),
-        "resume_cut" => i(ctx.dev.resume()),
-        "confirm_pass_done" => i(ctx.dev.confirm_pass_done()),
+        "cancel_cut" => i(ctx.dev.cancel_addressed(arg(a, "host")?, arg(a, "instanceId")?)),
+        "resume_cut" => i(ctx.dev.resume_addressed(arg(a, "host")?, arg(a, "instanceId")?)),
+        "confirm_pass_done" => i(ctx.dev.confirm_addressed(arg(a, "host")?, arg(a, "instanceId")?)),
         "list_presets" => {
             let id: String = arg(a, "machineId")?;
             i(desktop::settings::presets_path().and_then(|p| desktop::device::list_presets(&p, &id)))
@@ -169,10 +177,19 @@ pub fn dispatch(ctx: &Ctx, cmd: &str, a: &Value) -> Reply {
         }
         "settings_ranges" => {
             let id: Option<String> = arg(a, "machineId")?;
-            i(match id {
+            let settings = match id {
                 Some(id) => ctx.dev.caps_for(&id).map(|c| cutplan::preflight::settings_ranges_for(&c)),
                 None => Ok(cutplan::preflight::SETTINGS_RANGES),
-            })
+            };
+            // The desktop's `Ranges`: the settings flattened, the weed bounds and defaults beside.
+            i(settings.map(|settings| {
+                let mut out = serde_json::to_value(settings).unwrap_or(Value::Null);
+                if let Value::Object(map) = &mut out {
+                    map.insert("weed".into(), serde_json::to_value(cutplan::weed::WEED_RANGES).unwrap_or(Value::Null));
+                    map.insert("weedDefaults".into(), serde_json::to_value(cutplan::weed::WEED_DEFAULTS).unwrap_or(Value::Null));
+                }
+                out
+            }))
         }
         "save_preset" => {
             let preset: cutplan::presets::MaterialPreset = arg(a, "p")?;
@@ -209,6 +226,15 @@ pub fn dispatch(ctx: &Ctx, cmd: &str, a: &Value) -> Reply {
         // A browser uploads the image instead (`POST /upload`), and names it by what it was saved as.
         "pick_image" => not_here("The native file picker"),
         "force_quit" => not_here("Quitting the server from the page"),
+        // The desktop's close guard: a browser tab closing stops nothing on the server.
+        "cancel_quit" | "set_close_guard_ready" => Ok(Value::Null),
+        // One preferences file for the server, like its presets and usage log: on a shared Pi the
+        // appearance and units are the room's, not one browser's.
+        "get_preferences" => i(preferences_path().and_then(|p| desktop::preferences::load(&p).map_err(IpcError::from))),
+        "set_preferences" => i(preferences_path().and_then(|p| {
+            desktop::preferences::update(&p, arg(a, "appearance").map_err(arg_error)?, arg(a, "units").map_err(arg_error)?)
+                .map_err(IpcError::from)
+        })),
         // The server's own commands, which the desktop has no counterpart for (`update.rs`).
         "web_update_status" => Ok(ctx.updates.status()),
         "web_update_check" => ctx.updates.check(),
@@ -231,6 +257,7 @@ fn test_cut(ctx: &Ctx, a: &Value) -> Reply {
             device_instance_id: request.device_instance_id,
             doc_revision: cutplan::doc_revision(&scratch.editor.doc).to_string(),
             grouping: cutplan::Grouping::Single,
+            weed: None,
             passes: vec![desktop::device::ConfiguredPassDto { key: cutplan::PassKey::All, enabled: true, ..request.pass }],
             operator: request.operator,
         };
@@ -239,8 +266,22 @@ fn test_cut(ctx: &Ctx, a: &Value) -> Reply {
     i(prepared.and_then(|(planned_for, passes, usage)| ctx.dev.execute_logged_cut(planned_for, passes, Some(usage))))
 }
 
+fn preferences_path() -> Result<PathBuf, IpcError> {
+    desktop::preferences::default_preferences_path()
+        .ok_or_else(|| IpcError::new("no_config_dir", "this system has no configuration directory"))
+}
+
+fn arg_error(e: Value) -> IpcError {
+    IpcError::new("input", e.as_str().unwrap_or("invalid argument"))
+}
+
+/// The desktop's `HistoryDto`, whose fields stay snake_case on the wire.
+fn json_value(fields: &[(&str, bool)]) -> Value {
+    Value::Object(fields.iter().map(|(k, v)| ((*k).to_string(), Value::Bool(*v))).collect())
+}
+
 fn trace_error(e: trace::TraceError) -> IpcError {
-    IpcError { code: e.code().into(), message: e.to_string() }
+    IpcError::new(e.code(), e.to_string())
 }
 
 #[cfg(test)]

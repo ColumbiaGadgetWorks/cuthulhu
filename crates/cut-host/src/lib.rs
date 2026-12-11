@@ -16,6 +16,8 @@ mod resolve;
 pub mod config;
 pub mod frame;
 pub mod host;
+/// The fork's `migrate-tokens` step (FORK.md, Migrations).
+pub mod migrate;
 pub mod protocol;
 pub mod serve;
 pub mod shutdown;

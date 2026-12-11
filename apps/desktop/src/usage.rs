@@ -526,7 +526,7 @@ mod tests {
     }
 
     fn status(phase: Phase, ended: Option<Ended>, cut: bool) -> CutStatus {
-        CutStatus { phase, ended, actions: Actions { cut, ..Actions::default() }, pass: None, sent: None, error: None }
+        CutStatus { phase, ended, actions: Actions { cut, ..Actions::default() }, pass: None, sent: None, error: None, job_id: 0 }
     }
 
     fn event(job_id: u64, kind: DeviceEventKind, status: CutStatus) -> DeviceEvent {

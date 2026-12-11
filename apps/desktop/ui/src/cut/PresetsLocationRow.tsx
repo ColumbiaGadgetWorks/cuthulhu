@@ -59,7 +59,7 @@ export function PresetsLocationRow({ guard, onChanged, disabled }: Props) {
     <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
         <span>Presets file:</span>
-        <span data-testid="presets-location" style={{ color: "var(--muted)", overflowWrap: "anywhere" }}>
+        <span data-testid="presets-location" style={{ color: "var(--muted-foreground)", overflowWrap: "anywhere" }}>
           {loc === null ? "…" : locationSummary(loc)}
         </span>
         <div style={{ flex: 1 }} />

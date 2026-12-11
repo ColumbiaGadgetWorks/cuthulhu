@@ -1,49 +1,57 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
-import { download, isWeb, listen } from "./transport";
-import { PiFilesDialog } from "./web/PiFilesDialog";
-import { ServerDialog } from "./web/ServerDialog";
-import { checkForUpdate } from "./web/server";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { listen } from "./transport";
+import { Cpu, Layers, SlidersHorizontal } from "lucide-react";
 import * as ipc from "./ipc";
+import { armCloseGuard } from "./closeGuard";
+import { answerQuitPrompt } from "./quitPrompt";
+import { Toaster } from "./components/ui/sonner";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./components/ui/tabs";
+import { TooltipProvider } from "./components/ui/tooltip";
+import { useActiveCutter } from "./hooks/useActiveCutter";
+import { useDevices } from "./hooks/useDevices";
+import { useDocument } from "./hooks/useDocument";
+import { useJob } from "./hooks/useJob";
+import { useUnits } from "./hooks/useUnits";
+import { formatLength } from "./length";
+import { DevicesTab } from "./panels/DevicesTab";
 import { Canvas2DRenderer } from "./render/Canvas2DRenderer";
-import { unionBounds, type Affine6, type Bounds, type Scene, type ShapeGeom } from "./render/hittest";
+import { unionBounds, type Affine6, type Scene, type ShapeGeom } from "./render/hittest";
 import { pathBounds } from "./render/pathdata";
 import { IDENTITY, compose, transformBounds } from "./render/affine";
 import { outermost, shapesUnder, toggleId } from "./interaction/marquee";
+import { selectionBounds } from "./interaction/selectionBox";
 import { AXIS, alignMoves, distributeBlock, distributeMoves, type AlignMode, type Axis, type Unit } from "./interaction/align";
 import type { Matrix } from "./interaction/transform";
-import { useCanvasInteraction, type CommitOutcome, type DrawKind, type EditsLock } from "./interaction/useCanvasInteraction";
-import { viewMatrix, zoomPercent } from "./interaction/viewport";
+import { useCanvasInteraction, type CommitOutcome, type EditsLock } from "./interaction/useCanvasInteraction";
+import { viewMatrix, zoomPercent, type Inset } from "./interaction/viewport";
 import { TopBar } from "./panels/TopBar";
 import { ToolRail } from "./panels/ToolRail";
 import { LayersPanel } from "./panels/LayersPanel";
-import { PropertiesPanel } from "./panels/PropertiesPanel";
+import { passFactLabel, PropertiesPanel } from "./panels/PropertiesPanel";
+import { RULER_PX, ZOOM_BAR_CLEAR_PX, Rulers, ZoomControls } from "./panels/CanvasChrome";
 import { selectionCutLineType, type CutLineTypeJson } from "./panels/cutLineType";
 import { effectiveMaterials, selectionAssignment, summariseEffectiveMaterial } from "./panels/materialPreset";
-import type { Preset } from "./cut/viewmodel";
-import { StatusBar, type ZoomCommand } from "./panels/StatusBar";
-import { CutDialog } from "./cut/CutDialog";
+import { StatusBar } from "./panels/StatusBar";
+import { EmptyCanvas } from "./panels/EmptyCanvas";
+import { DemoMenu } from "./demo/DemoMenu";
+import { JobPanel } from "./cut/job/JobPanel";
+import { jobIsActive, jobSurface, placeOf } from "./cut/job/model";
+import { JobStatusChip, SwapBar, SwapChip } from "./cut/job/SwapBar";
+import { SendSheet } from "./cut/send/SendSheet";
+import type { WeedDraft } from "./cut/viewmodel";
 import { TraceDialog } from "./trace/TraceDialog";
-import { UsageLogDialog } from "./usage/UsageLogDialog";
 import { TextDialog } from "./text/TextDialog";
-import { selectedText, type TextSource } from "./text/viewmodel";
-import { PrintCutDialog } from "./printcut/PrintCutDialog";
-import { SimpleDock } from "./simple/SimpleDock";
-import { ColorPalette } from "./simple/ColorPalette";
-import { readLayout, writeLayout, type Layout } from "./simple/layout";
-import { ShapeToolDialog } from "./shapes/ShapeToolDialog";
-import { COPIES_FORM, NEST_FORM, OFFSET_FORM, WEED_FORM, nestRefusal, type NestRequest } from "./shapes/viewmodel";
-import { nest } from "./interaction/nest";
-import type { ShapeTool } from "./panels/ToolRail";
+import { useForkTools } from "./fork/useForkTools";
+import { useTheme } from "./useTheme";
+import { colorModeVinyl, selectionHasFaintVinyl } from "./render/vinyl";
+import { matBounds, matKindLabel, matKindsFor, offeredKind, clampRollLength, ROLL_DEFAULT_MM, type MatKind } from "./render/mat";
+import { documentPasses } from "./panels/layerRows";
+import { rotationMove, worldRotationDegrees } from "./panels/rotation";
 
-/** `window.localStorage` itself can throw (blocked site data), not just its methods. */
-function layoutStorage(): Storage | null {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
+// Folded away in a production build: DEV is false, and the env member is replaced before emit,
+// so DemoMenu and the fixture strings are not in dist/.
+const demoStatesOn = import.meta.env.DEV && import.meta.env.VITE_CUTHULHU_DEMO_STATES === "1";
 
 // Shapes mirroring the Rust `document` crate's serde JSON. Loose but sufficient for the
 // paths this UI actually reads — see crates/document/src/{node,delta,machine}.rs.
@@ -53,9 +61,7 @@ export type { Affine6 };
 export type ShapeKindJson =
   | { Rect: { w: number; h: number } }
   | { Ellipse: { rx: number; ry: number } }
-  // `d` is the outline the text was last drawn with; empty only in a document from before it was
-  // cached (see `ShapeKind::Text`), which then shows no geometry until it is edited.
-  | { Text: { family: string; size_mm: number; text: string; d?: string } }
+  | { Text: { family: string; size_mm: number; text: string } }
   | { Path: { d: string } };
 
 export type NodeKindJson = "Layer" | "Group" | { Shape: ShapeKindJson };
@@ -67,14 +73,15 @@ type NodeOpJson =
   | { Remove: { parent: number; id: number } }
   | { Update: { id: number; before: unknown; after: unknown } };
 
+export type StyleJson = { stroke: number | null; fill: number | null };
+
 export type DocNode = {
   id: number;
   kind: NodeKindJson;
   transform: Affine6;
+  style: StyleJson;
   cut_line_type: CutLineTypeJson;
   material_preset: ipc.PresetAssignmentJson;
-  /** `0xRRGGBBAA`, mirroring `document::Style`; the stroke is what puts a shape on a layer. */
-  style?: { stroke: number | null; fill: number | null };
   children: number[];
 };
 
@@ -85,8 +92,8 @@ export type DocSnapshot = {
   root: number;
   artboard: { x: number; y: number; w: number; h: number };
   machine: MachineProfile | null;
-  /** Saved cut-job settings; absent from an older backend's snapshot. */
-  job?: ipc.JobSettings;
+  /** The fork's cut job saved with the project; absent from a document never cut. */
+  job?: import("./fork/ipc").JobSettings;
 };
 
 function shapeBounds(kind: ShapeKindJson) {
@@ -96,15 +103,16 @@ function shapeBounds(kind: ShapeKindJson) {
     // Ellipse's local space is centered at (rx, ry), bounds 0..2rx / 0..2ry.
     return { x: 0, y: 0, w: kind.Ellipse.rx * 2, h: kind.Ellipse.ry * 2 };
   }
+  // Text nodes are converted server-side into a Path before insertion (add_text mints a
+  // Path node), so this is the real Path bounds path too.
   if ("Path" in kind) return pathBounds(kind.Path.d) ?? { x: 0, y: 0, w: 0, h: 0 };
-  return pathBounds(kind.Text.d ?? "") ?? { x: 0, y: 0, w: 0, h: 0 };
+  return { x: 0, y: 0, w: 0, h: 0 }; // bare Text kind shouldn't reach here at runtime
 }
 
 function shapeGeom(kind: ShapeKindJson): ShapeGeom | undefined {
   if ("Rect" in kind) return { t: "rect", w: kind.Rect.w, h: kind.Rect.h };
   if ("Ellipse" in kind) return { t: "ellipse", rx: kind.Ellipse.rx, ry: kind.Ellipse.ry };
   if ("Path" in kind) return { t: "path", d: kind.Path.d };
-  if ("Text" in kind && kind.Text.d) return { t: "path", d: kind.Text.d };
   return undefined;
 }
 
@@ -119,7 +127,15 @@ function buildScene(doc: DocSnapshot): Scene {
       // `bounds` is its axis-aligned world box (all four corners, so committed scale and
       // rotation both show up), for the marquee and the properties panel.
       const local = shapeBounds(n.kind.Shape);
-      nodes.push({ id: n.id, bounds: transformBounds(world, local), local, shape: shapeGeom(n.kind.Shape), world });
+      nodes.push({
+        id: n.id,
+        bounds: transformBounds(world, local),
+        local,
+        shape: shapeGeom(n.kind.Shape),
+        world,
+        vinyl: colorModeVinyl(n.style),
+        cut: n.cut_line_type !== "NoCut",
+      });
     } else {
       for (const child of n.children) walk(child, world);
     }
@@ -128,31 +144,9 @@ function buildScene(doc: DocSnapshot): Scene {
   return { nodes };
 }
 
-/** How far inside the registration marks' outer corners nested pieces start, mm. */
-const MARKS_INSET_MM = 6;
-
-/** Every visible stroke colour of the shapes at or under `ids`. */
-function strokesUnder(doc: DocSnapshot, ids: number[]): number[] {
-  const found = new Set<number>();
-  const stack = [...ids];
-  const seen = new Set<number>();
-  while (stack.length > 0) {
-    const id = stack.pop()!;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const n = doc.nodes[id];
-    if (!n) continue;
-    if (typeof n.kind === "object" && "Shape" in n.kind) {
-      const stroke = n.style?.stroke ?? null;
-      if (stroke !== null && (stroke & 0xff) !== 0) found.add(stroke >>> 0);
-    } else stack.push(...n.children);
-  }
-  return [...found];
-}
-
 /** One align unit per id, bounded by every shape it moves (`expand`) as they stand in `scene`, in
  *  document order (the scene's, by each unit's first shape), since that breaks a distribute tie. */
-function unitsOf(s: Scene, ids: number[], expand: (ids: number[]) => number[]): Unit[] {
+export function unitsOf(s: Scene, ids: number[], expand: (ids: number[]) => number[]): Unit[] {
   if (ids.length === 0) return [];
   const at = new Map(s.nodes.map((n, i) => [n.id, i]));
   const found = ids.flatMap((id) => {
@@ -167,177 +161,124 @@ function unitsOf(s: Scene, ids: number[], expand: (ids: number[]) => number[]): 
   return found.sort((a, b) => a.first - b.first).map((f) => f.unit);
 }
 
+function countShapes(doc: DocSnapshot | null): number {
+  if (!doc) return 0;
+  return Object.values(doc.nodes).filter((node) => typeof node.kind === "object" && "Shape" in node.kind).length;
+}
+
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<Canvas2DRenderer | null>(null);
+  const theme = useTheme();
+  // The canvas hook does not exist yet on the first line. Edits read it when they start, which is
+  // after this render has stored the real lock.
+  const editsLockNow = useRef<() => EditsLock>(() => "loading");
+  const docState = useDocument(editsLockNow);
+  const {
+    doc, selected, setSelected, machines, presets, presetsLoaded, setError, errorAt, lastPath, setLastPath,
+    docRev, history, refresh, run, edit, lockReason, waitForEdits, noteLoaded, root,
+  } = docState;
 
-  const [doc, setDoc] = useState<DocSnapshot | null>(null);
-  const [selected, setSelected] = useState<number[]>([]);
-  const [machines, setMachines] = useState<MachineProfile[]>([]);
-  const [tool, setTool] = useState<"select" | DrawKind>("select");
-  const [error, setErrorState] = useState<string | null>(null);
-  // When the message on screen was raised, on the clock the canvas stamps its requests with: a
-  // commit clears only a message older than the request it carries (Copilot on #301).
-  const errorAt = useRef(0);
-  const setError = useCallback((next: SetStateAction<string | null>) => {
-    if (typeof next === "string") errorAt.current = performance.now();
-    setErrorState(next);
-  }, []);
-  const [lastPath, setLastPath] = useState<string | null>(null);
-  const [cutOpen, setCutOpen] = useState(false);
-  /** Shapes on a layer with Output off, reported by the simple dock for the canvas to dim. */
-  const [mutedIds, setMutedIds] = useState<number[]>([]);
-  const [usageOpen, setUsageOpen] = useState(false);
-  const [layout, setLayout] = useState<Layout>(() => readLayout(layoutStorage()));
-  const toggleLayout = () => {
-    const next: Layout = layout === "simple" ? "classic" : "simple";
-    writeLayout(layoutStorage(), next);
-    setLayout(next);
-  };
-  // Which text the dialog is for: a new one, or the Text node it is rewriting.
-  const [textOpen, setTextOpen] = useState<null | "new" | TextSource>(null);
-  const [shapeTool, setShapeTool] = useState<"offset" | "weed" | "copies" | "nest" | null>(null);
-  const [printCutOpen, setPrintCutOpen] = useState(false);
-  const [piFilesOpen, setPiFilesOpen] = useState(false);
-  const [serverOpen, setServerOpen] = useState(false);
-  const [updateAvailable, setUpdateAvailable] = useState(false);
-  // Asked once per page load, quietly: a Pi with no internet just never shows the badge.
+  // A preferences failure is the same toast as a document one. It is not cleared when the fault
+  // goes away: a later edit owns that, and wiping it would hide a message that arrived in between.
   useEffect(() => {
-    if (!isWeb()) return;
-    checkForUpdate().then((c) => setUpdateAvailable(c.updateAvailable), () => {});
-  }, []);
+    if (theme.fault) setError(theme.fault.message);
+  }, [theme.fault, setError]);
+
+  const [tool, setTool] = useState("select");
+  const [cutOpen, setCutOpen] = useState(false);
+  const [swapCollapsed, setSwapCollapsed] = useState(false);
+  const [expandJob, setExpandJob] = useState(0);
+  // The cut dialog's weed controls, kept here so reopening the dialog keeps them. Per session, not
+  // in the project: a weed tweak saved in the document would be an undoable edit that also makes
+  // the open plan stale. (`ponytail:` an operator who always borders sets it once per launch;
+  // upgrade by remembering it in preferences.json, which already holds appearance.)
+  const [cutWeed, setCutWeed] = useState<WeedDraft | null>(null);
+  const [textOpen, setTextOpen] = useState(false);
   const [tracePath, setTracePath] = useState<string | null>(null);
-  const [status, setStatus] = useState<ipc.CutStatus>(ipc.DISCONNECTED_STATUS);
-  /** The machine's material presets, for the properties panel's control. Loaded here rather
-   *  than in the panel because the document names the machine, and read for the *document's*
-   *  machine rather than the connected one: a preset assigned to a Node is saved in the
-   *  project, so the choice must not depend on which cutter happens to be plugged in. The cut
-   *  dialog keeps its own list for the connected machine, which is what its settings apply to. */
-  const [presets, setPresets] = useState<Preset[]>([]);
+  const [rightTab, setRightTab] = useState("layers");
+  // Shared with the Send sheet. Layers blocks and the pass list are the same split; a mode
+  // the sheet fails to plan is put back here, so the two cannot disagree.
+  const [grouping, setGrouping] = useState<ipc.Grouping>("Color");
+  // The mat is view state. Saving it in the project is #199; a reload starts back on 12×12.
+  const [matKind, setMatKind] = useState<MatKind>("12x12");
+  const [rollLengthMm, setRollLengthMm] = useState(ROLL_DEFAULT_MM);
+  // Rulers match the approved canvas. The control turns them off; the fit inset follows.
+  const [rulers, setRulers] = useState(true);
 
   const scene = useMemo(() => (doc ? buildScene(doc) : { nodes: [] }), [doc]);
-
-  // Every successful snapshot gets the next revision, set in the same render as the document it
-  // came with. A pending canvas preview retires by revision, not on any new document, because
-  // queued commits can render an earlier one's snapshot while a later one is still on the wire.
-  const revCounter = useRef(0);
-  const [docRev, setDocRev] = useState(0);
-  // Bumped when a load replaces the document. A snapshot asked for before that answers with the
-  // document that left; rendered after the load, it showed that one under the next revision, which
-  // also lifted the edit lock over the loaded document (Copilot on #301). So it is dropped, and
-  // null says nothing rendered.
-  const docGen = useRef(0);
-  // Snapshots in the order they were asked for, and the latest that rendered. One answering after a
-  // newer one rendered is older than what is on screen: shown under the next revision, it put the
-  // canvas back to before an edit the newer one already showed (CodeRabbit on #301). It answers
-  // with the revision on screen instead, which was read later and so holds everything it would
-  // have: as null, a transform's preview stayed up over that newer scene (Copilot on #301).
-  const snapshotsAsked = useRef(0);
-  const snapshotShown = useRef(0);
-  // Whether the last read of this document failed. After a load, edits stay locked until its
-  // snapshot renders; when that read fails nothing else will render one, so the lock says to Reload
-  // rather than that the document is still loading (silent-failure-hunter on #301).
-  const [readFailed, setReadFailed] = useState(false);
-  const refresh = useCallback(async (): Promise<number | null> => {
-    const gen = docGen.current;
-    const asked = ++snapshotsAsked.current;
-    let json: string;
-    try {
-      json = (await ipc.snapshot()) as string;
-    } catch (e) {
-      if (gen === docGen.current) setReadFailed(true);
-      throw e;
-    }
-    if (gen !== docGen.current) return null;
-    if (asked < snapshotShown.current) return revCounter.current;
-    snapshotShown.current = asked;
-    const parsed = JSON.parse(json) as DocSnapshot;
-    const rev = ++revCounter.current;
-    setDoc(parsed);
-    setDocRev(rev);
-    setReadFailed(false);
-    return rev;
-  }, []);
-
-  // ponytail: every command re-fetches the full snapshot instead of applying its returned
-  // Delta locally with reconcile() — correct and simple while scenes stay tiny. Canvas gestures
-  // (useCanvasInteraction) use applyOptimistic for live feedback, then also just re-fetch once
-  // their commit lands; reconcile() stays unused until per-frame delta application is worth it.
-  const run = useCallback(
-    async (fn: () => Promise<unknown>) => {
-      try {
-        setError(null);
-        await fn();
-        await refresh();
-        return true;
-      } catch (e) {
-        // No silent failures: every caught error is surfaced in the status bar. Device/cut
-        // commands reject with a structured IpcError, not a string — ipcErrorMessage handles
-        // both that and the plain-string rejections from the older doc-editing commands.
-        setError(ipc.ipcErrorMessage(e));
-        return false;
-      }
-    },
-    [refresh],
+  const mat = useMemo(() => {
+    if (!doc) return null;
+    const width = doc.machine?.width_mm ?? doc.artboard.w;
+    return matBounds(offeredKind(matKind, doc.machine?.id ?? null), width, rollLengthMm);
+  }, [doc, matKind, rollLengthMm]);
+  const contentBounds = useMemo(
+    () => (scene.nodes.length > 0 ? unionBounds(scene.nodes.map((n) => n.bounds)) : null),
+    [scene],
   );
-
-  // Returns the request so a caller that polls can wait for it: a tick that fires while the last
-  // one is still in flight has to be skipped, and it cannot skip what it cannot see finish.
-  const refreshDeviceState = useCallback(() => {
-    return ipc
-      .getDeviceState()
-      .then(setStatus)
-      .catch((e) => setError(ipc.ipcErrorMessage(e)));
-  }, []);
-
+  const inset = useMemo<Inset>(
+    () => ({
+      left: rulers ? RULER_PX : 0,
+      top: rulers ? RULER_PX : 0,
+      right: 0,
+      // The bar sits on the canvas, so the mat is fitted to the area above it.
+      bottom: ZOOM_BAR_CLEAR_PX,
+    }),
+    [rulers],
+  );
+  const job = useJob(setError);
+  const status = job.status;
+  // One interval for every host. Live while someone is looking, or a job still needs the poll
+  // that notices the host has gone. Idle is ten seconds, and no hosts means no interval.
+  const devicesLive = cutOpen || rightTab === "devices" || (job.tracking && (jobIsActive(status.phase) || job.offlineHost !== null));
+  const { devices, hosts, statuses, stale, listError: deviceListError, refresh: refreshDevices } = useDevices(devicesLive, job.applyPoll);
+  const { unit, setUnit } = useUnits(setError);
+  const matLabel = useMemo(() => {
+    if (!doc) return "";
+    const kind = offeredKind(matKind, doc.machine?.id ?? null);
+    if (kind === "roll") return `Roll · ${formatLength(rollLengthMm, unit)} ${unit}`;
+    return matKindLabel(kind, unit);
+  }, [doc, matKind, rollLengthMm, unit]);
+  const presetLookup = useMemo(() => ({ presets, loaded: presetsLoaded }), [presets, presetsLoaded]);
+  const designFor = useCallback((machineId: string) => edit(() => ipc.setMachine({ machineId })), [edit]);
+  const cutter = useActiveCutter({
+    profileId: doc?.machine?.id ?? null,
+    shapeCount: countShapes(doc),
+    machines,
+    designFor,
+    refreshDeviceState: job.refreshDeviceState,
+    onError: setError,
+  });
   useEffect(() => {
-    refresh().catch((e) => setError(ipc.ipcErrorMessage(e)));
-    ipc
-      .listMachines()
-      .then((m) => setMachines(m as MachineProfile[]))
-      .catch((e) => setError(ipc.ipcErrorMessage(e)));
-  }, [refresh]);
+    job.attach(cutter.device);
+  }, [cutter.device, job.attach]);
 
-  // Re-read when the document's machine changes, because presets are machine-scoped: a project
-  // converted from a Cameo to a Puma must not keep offering Cameo materials. No machine set
-  // means no list — there is nothing for a preset id to be scoped to yet.
-  const docMachineId = doc?.machine?.id ?? null;
-  useEffect(() => {
-    if (docMachineId === null) {
-      setPresets([]);
-      return;
-    }
-    ipc
-      .listPresets(docMachineId)
-      .then((p) => setPresets(p as Preset[]))
-      .catch((e) => setError(ipc.ipcErrorMessage(e)));
-  }, [docMachineId]);
-
-  // Mount-once device-event listener. Every event carries the status that held when it
-  // was sent, so keeping the latest is the whole job — no event-kind interpreting, no
-  // job-id filtering (one worker sends them in order over one channel), no poll.
-  useEffect(() => {
-    const unlisten = listen<ipc.DeviceEvent>("device-event", (e) => {
-      setStatus(e.payload.status);
-    });
-    return () => {
-      unlisten.then((f) => f());
-    };
-  }, []);
-
-  // Backend refuses to close the window mid-cut (main.rs's on_window_event calls
-  // prevent_close and emits this instead) — ask the user, then force_quit if they
-  // confirm. No-op on cancel, so the window just stays open.
-  useEffect(() => {
-    const unlisten = listen("cut-in-progress", () => {
-      if (window.confirm("A cut is in progress — quit anyway?")) {
-        ipc.forceQuit().catch((e) => setError(ipc.ipcErrorMessage(e)));
-      }
-    });
-    return () => {
-      unlisten.then((f) => f());
-    };
-  }, []);
+  // Backend refuses to close the window while a cut it started may still be running (main.rs's
+  // on_window_event emits this and then calls prevent_close) — ask the operator, then force_quit
+  // if they confirm. The Dock's Quit and a logout raise the same prompt, and there the OS is
+  // waiting on an answer (`NSTerminateLater`), so a dismissal is told to the backend too:
+  // `cancel_quit` replies "stay" to the OS when one is owed and does nothing for the window close,
+  // which is why this does not need to know which door raised the prompt.
+  //
+  // The handshake itself lives in `closeGuard.ts`: its ordering is the invariant, and an effect
+  // body is not something a test in this UI can observe.
+  useEffect(
+    () =>
+      armCloseGuard({
+        setReady: ipc.setCloseGuardReady,
+        listen: (onWarning) => listen("cut-in-progress", onWarning),
+        onWarning: () => {
+          void answerQuitPrompt({
+            ask: ipc.askToQuit,
+            forceQuit: ipc.forceQuit,
+            cancelQuit: ipc.cancelQuit,
+            onError: (e) => setError(ipc.ipcErrorMessage(e)),
+          });
+        },
+        onError: (e) => setError(ipc.ipcErrorMessage(e)),
+      }),
+    [],
+  );
 
   useEffect(() => {
     const ctx = canvasRef.current?.getContext("2d");
@@ -357,6 +298,9 @@ export function App() {
     setSelected,
     expand,
     artboard: doc?.artboard ?? null,
+    mat,
+    contentBounds,
+    inset,
     // Not `run`: it reports one `false` for two failures that need opposite repairs. A refused
     // transform must put the shape back; one that landed but could not be re-read must keep it,
     // because the backend already holds the new geometry (silent-failure-hunter on #298).
@@ -387,100 +331,35 @@ export function App() {
       }
     },
     sceneRev: docRev,
-    drawTool: tool === "select" ? null : tool,
-    // Back to Select once the shape is down, so the next press moves what was drawn rather than
-    // drawing another on top of it — what the tool rail's one-shot buttons always did.
-    onDraw: (kind, b) => {
-      setTool("select");
-      const shape = kind === "rect" ? { Rect: { w: b.w, h: b.h } } : { Ellipse: { rx: b.w / 2, ry: b.h / 2 } };
-      void edit(async () => selectAdded(await ipc.addPrimitive({ parent: root, kind: shape, at: [b.x, b.y] })));
-    },
   });
-
-  // Every other command that changes the document, refused while Open or Reload replaces it and
-  // until the loaded one renders: each names ids or the root of the document on screen, which the
-  // loaded one reuses, so a Delete pressed during a Reload removed what it gave those ids
-  // (CodeRabbit on #301). Refused with a word, like the panel's locked controls.
-  // The lock is read when an edit starts, and some then wait before they send (an import reads its
-  // file first): a load waits for every edit started before it, or one could name the old root in
-  // the new document (CodeRabbit on #301). `run` never rejects, so neither does the wait.
-  const editsStarted = useRef(new Set<Promise<boolean>>());
-  const { editsLockNow } = interaction;
-  const lockReason = (lock: EditsLock) =>
-    lock === null ? null
-    : lock === "unread" && readFailed ? "the loaded document could not be read. Reload to try again"
-    : "waiting for the document to load";
-  // A refusal after the loaded document's read failed also reads it again: the lock lifts once a
-  // snapshot renders, so the next try can go through without a Reload.
-  const refuseEdit = useCallback(
-    (lock: "loading" | "unread") => {
-      if (lock === "loading" || !readFailed) {
-        setError("Not applied: the document is still loading");
-        return;
-      }
-      const refused = "Not applied: the loaded document could not be read. Reading it again";
-      setError(refused);
-      refresh().then(
-        (rev) => {
-          // Null: a newer load replaced the document meanwhile, and its own read speaks for it.
-          if (rev === null) return;
-          setError((shown) => (shown === refused ? "Not applied, but the loaded document is on screen now: try again" : shown));
-        },
-        (e) => {
-          const failed = `Not applied: the loaded document could not be read: ${ipc.ipcErrorMessage(e)}. Reload to try again`;
-          setError((shown) => (shown === refused ? failed : shown));
-        },
-      );
-    },
-    [readFailed, refresh, setError],
-  );
-  const edit = useCallback(
-    (fn: () => Promise<unknown>) => {
-      const lock = editsLockNow();
-      if (lock !== null) {
-        refuseEdit(lock);
-        return Promise.resolve(false);
-      }
-      const started = run(fn);
-      editsStarted.current.add(started);
-      void started.finally(() => editsStarted.current.delete(started));
-      return started;
-    },
-    [run, refuseEdit, editsLockNow],
-  );
+  // Stored for the next edit. The document hook reads it when an edit starts, which is after this.
+  editsLockNow.current = interaction.editsLockNow;
+  const fitContentNow = useRef(interaction.requestFitContent);
+  fitContentNow.current = interaction.requestFitContent;
 
   // Inside `replaceDocument`, which has locked edits by then, so nothing joins the set while it waits.
-  // New goes the same way as Open: it reuses ids just as a loaded document does.
-  const replaceWith = (replace: () => Promise<unknown>) =>
+  const loadDocument = (path: string) =>
     interaction.replaceDocument(async () => {
-      await Promise.all(editsStarted.current);
-      await replace();
-      docGen.current++;
-      setReadFailed(false);
+      await waitForEdits();
+      await ipc.loadProject({ path });
+      noteLoaded();
     });
-  const loadDocument = (path: string) => replaceWith(() => ipc.loadProject({ path }));
-  // Held for the whole load, not cleared before it: the backend has replaced the document by the
-  // time loadProject resolves, and a commit settling in between would drain into it (CodeRabbit on
-  // #301), as would an edit made while it loads.
-  const openPath = async (p: string) => {
-    await loadDocument(p);
-    setLastPath(p);
-    setSelected([]); // loaded doc may not contain the old ids
-    interaction.requestFit();
-  };
 
   const { repaint } = interaction;
   useEffect(() => {
     const r = rendererRef.current;
     if (!r) return;
-    r.setArtboard(doc?.artboard ?? null);
+    r.setMat(mat);
+    r.setGridUnit(unit);
     r.setView(viewMatrix(interaction.view));
-    r.setMuted(layout === "simple" ? mutedIds : []);
     // The hook draws the scene, so a redraw here cannot paint the committed scene over a live
     // gesture. `scene` and `selected` are listed because they are what it draws; `size` because a
     // resize clears the backing store and nothing else would repaint it.
     repaint();
-  }, [scene, selected, doc, interaction.view, interaction.size, repaint, mutedIds, layout]);
+    // `theme.resolved` is what the canvas reads out of the CSS variables. A theme
+    // change does not touch the scene, so without it the selection stays in the
+    // previous theme's colour until the next gesture.
+  }, [scene, selected, doc, mat, unit, interaction.view, interaction.size, repaint, theme.resolved]);
 
   // Clears selection only once the delete actually lands, so a failed delete leaves the
   // (still valid) selection in place, and a successful one can't leave stale ids around to
@@ -491,97 +370,15 @@ export function App() {
     });
   }, [edit, selected]);
 
-  // Each press its own key: a keyed edit replaces a queued one with the same key, and two quick
-  // presses must move twice.
-  const nudgeSeq = useRef(0);
-  const nudge = useCallback(
-    (dx: number, dy: number) => {
-      const ids = doc ? outermost(doc.nodes, selected) : [];
-      if (ids.length > 0) interaction.transformEach(`nudge:${nudgeSeq.current++}`, () => [{ ids, m: [1, 0, 0, 1, dx, dy] }]);
-    },
-    [doc, selected, interaction],
-  );
-  // A copy beside the selection, selected so the next drag moves it: Ctrl+D as everywhere else.
-  const duplicate = useCallback(() => {
-    if (selected.length === 0) return;
-    // `selectAdded` is declared below; it only reads its argument and `setSelected`.
-    void edit(async () => selectAdded(await ipc.arrayCopies({ ids: selected, cols: 2, rows: 1, gapXMm: 5, gapYMm: 0 })));
-  }, [edit, selected]);
-  // Mirrored in place about the selection's centre, read when it is sent like align's moves.
-  const flip = (axis: "x" | "y") => {
-    const ids = units;
-    interaction.transformEach(`flip:${axis}:${ids.join(",")}`, (sc, now) => {
-      const shapes = new Set(now.expand(ids));
-      const boxes = sc.nodes.filter((n) => shapes.has(n.id)).map((n) => n.bounds);
-      if (boxes.length === 0) return [];
-      const b = unionBounds(boxes);
-      return [{ ids, m: axis === "x" ? [-1, 0, 0, 1, 2 * b.x + b.w, 0] : [1, 0, 0, -1, 0, 2 * b.y + b.h] }];
-    });
-  };
-
-  const { requestFit, zoomTo, zoomStep, effectiveScene } = interaction;
-  const zoom = useCallback(
-    (cmd: ZoomCommand) => {
-      if (cmd === "in" || cmd === "out" || cmd === "actual") return zoomStep(cmd);
-      const shapes = cmd === "selection" ? new Set(expand(selected)) : null;
-      const boxes = effectiveScene.nodes.filter((n) => shapes === null || shapes.has(n.id)).map((n) => n.bounds);
-      // With nothing to fit, the page is what there is to look at.
-      if (cmd === "page" || boxes.length === 0) requestFit();
-      else zoomTo(unionBounds(boxes));
-    },
-    [zoomStep, zoomTo, requestFit, effectiveScene, expand, selected],
-  );
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
-      // The editing shortcuts act on the canvas: with a dialog open, an arrow key or a letter
-      // belongs to the dialog, not to the shapes behind it.
-      const modal = document.querySelector('[aria-modal="true"]') !== null;
-      if ((e.key === "Delete" || e.key === "Backspace") && !typing) {
-        if (selected.length === 0) return;
-        e.preventDefault();
-        deleteSelected();
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !typing) {
-        e.preventDefault();
-        edit(() => (e.shiftKey ? ipc.redo() : ipc.undo()));
-      } else if (modal) {
-        return;
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a" && !typing) {
-        e.preventDefault();
-        if (doc) setSelected([...(doc.nodes[doc.root]?.children ?? [])]);
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d" && !typing) {
-        e.preventDefault();
-        duplicate();
-      } else if (e.key.startsWith("Arrow") && !typing && !e.metaKey && !e.ctrlKey) {
-        if (selected.length === 0) return;
-        e.preventDefault();
-        const step = e.shiftKey ? 10 : 1;
-        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
-        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-        nudge(dx, dy);
-      } else if ((e.metaKey || e.ctrlKey) && (e.key === "2" || e.key === "3") && !typing) {
-        e.preventDefault();
-        zoom(e.key === "2" ? "selection" : "fit");
-      } else if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        // The single-letter tool keys LightBurn and Inkscape share.
-        const key = e.key.toLowerCase();
-        if (e.key === "Escape" || key === "v") setTool("select");
-        else if (key === "r") setTool("rect");
-        else if (key === "e") setTool("ellipse");
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [selected, edit, deleteSelected, zoom, doc, duplicate, nudge]);
-
-  const root = doc?.root ?? 0;
   // Bounds of a single selection in a given scene. The fields read the effective scene, which holds
   // an unread or in-flight commit's preview, so they show (and compute from) where the shape is now.
   const boundsIn = (s: Scene) =>
     selected.length === 1 ? (s.nodes.find((n) => n.id === selected[0])?.bounds ?? null) : null;
   const selectedBounds = boundsIn(interaction.effectiveScene);
+  const selectedNode = selected.length === 1
+    ? interaction.effectiveScene.nodes.find((n) => n.id === selected[0])
+    : undefined;
+  const rotation = selectedNode?.world && selectedNode.local ? worldRotationDegrees(selectedNode.world) : null;
 
   // Through the hook rather than straight to the backend: a field edit then waits behind a
   // commit on the wire and builds its matrix from the geometry as it stands when it is sent, not
@@ -604,6 +401,18 @@ export function App() {
       const k = v / size;
       return axis === "w" ? [k, 0, 0, 1, b.x - k * b.x, 0] : [1, 0, 0, k, 0, b.y - k * b.y];
     });
+
+  // The canvas rotate handle's matrix: a world-space turn about the shape's centre. Groups have
+  // no scene node, so the field stays off for them.
+  const commitRotation = (degrees: number) => {
+    const id = selected[0];
+    if (selected.length !== 1 || id === undefined) return;
+    interaction.transformWith("r", [id], (s): Matrix | null => {
+      const node = s.nodes.find((n) => n.id === id);
+      if (!node?.world || !node.local) return null;
+      return rotationMove(node.world, node.local, degrees);
+    });
+  };
 
   // One unit per selected id that no other selected id contains, bounded by every shape it moves,
   // so a Group lines up as a drag would move it. Read from the scene the hook passes in, which holds
@@ -649,20 +458,24 @@ export function App() {
   );
 
   const cutLineType = doc ? selectionCutLineType(doc.nodes, selected) : null;
-  const textSelected = doc ? selectedText(doc.nodes, selected) : null;
-
-  const setStrokeColor = (rgba: number) => {
-    if (selected.length === 0) return;
-    edit(() => ipc.setStrokeColor({ ids: selected, rgba }));
-  };
-  // The stroke colours under the selection, for the palette to show which layer it is on.
-  const selectionStrokes = useMemo(() => (doc ? strokesUnder(doc, selected) : []), [doc, selected]);
-  const paletteDisabled =
-    lockReason(interaction.editsLock) ?? (selected.length === 0 ? "Select shapes to put them on a layer" : null);
+  const fork = useForkTools({
+    doc, selected, setSelected, units, expand, unitsOf, interaction, edit, run, refresh, setError, lastPath, setLastPath,
+    openPath: async (p) => {
+      await loadDocument(p);
+      setLastPath(p);
+      setSelected([]);
+      interaction.requestFit();
+    },
+  });
 
   const setCutLineType = (value: CutLineTypeJson) => {
     if (selected.length === 0) return;
     edit(() => ipc.setCutLineType({ ids: selected, value }));
+  };
+
+  const setCutLineTypeFor = (ids: number[], value: CutLineTypeJson) => {
+    if (ids.length === 0) return;
+    edit(() => ipc.setCutLineType({ ids, value }));
   };
 
   // The selection's own assignment, and what it resolves to. Both, because `Inherit` alone
@@ -677,6 +490,10 @@ export function App() {
   const materialsByNode = useMemo(
     () => (doc ? effectiveMaterials(doc.nodes, doc.root) : {}),
     [doc],
+  );
+  const passCount = useMemo(
+    () => (doc ? documentPasses(doc, grouping, materialsByNode).length : 0),
+    [doc, grouping, materialsByNode],
   );
   const effectiveMaterial = summariseEffectiveMaterial(materialsByNode, selected);
 
@@ -700,72 +517,13 @@ export function App() {
     [edit, selected],
   );
 
-  // Commands that add shapes select what they added, so the next move or delete acts on it.
-  // Only the outermost of them: a weed box's Group carries its border and lines along.
-  const selectAdded = (delta: unknown) => {
-    if (!Array.isArray(delta)) return;
-    const adds = (delta as NodeOpJson[]).flatMap((o) => ("Add" in o ? [o.Add] : []));
-    const ids = new Set(adds.map((a) => a.node.id));
-    const outer = adds.filter((a) => !ids.has(a.parent)).map((a) => a.node.id);
-    if (outer.length > 0) setSelected(outer);
-  };
-  const noSelection = selected.length === 0 ? "Select shapes first" : null;
-  // Through the canvas queue, like align: every piece's move is one batch and one undo, and a nest
-  // clicked while a drag's commit is on the wire packs the pieces from where that drag left them.
-  // Checked against the scene on screen first, so a nest that cannot place every piece moves none.
-  const onNest = async ({ gapMm, allowTurn }: NestRequest): Promise<boolean> => {
-    const lock = interaction.editsLockNow();
-    if (lock !== null) {
-      refuseEdit(lock);
-      return false;
-    }
-    if (!doc) return false;
-    // With registration on, the marks stay where they were printed and the pieces are packed
-    // inside them, where preflight will accept them; moved marks no longer match the sheet.
-    const reg = doc.job?.registration?.enabled ? doc.job.registration.marks : null;
-    const ids = units.filter((id) => id !== reg);
-    const areaIn = (sc: Scene, artboard: Bounds, ex: (ids: number[]) => number[]): Bounds => {
-      if (reg === null) return artboard;
-      const shapes = new Set(ex([reg]));
-      const boxes = sc.nodes.filter((n) => shapes.has(n.id)).map((n) => n.bounds);
-      if (boxes.length === 0) return artboard;
-      const b = unionBounds(boxes);
-      // ponytail: inset past the corner marks' 5 mm square and arms by a fixed 6 mm rather than
-      // packing around the marks' true outlines.
-      return { x: b.x + MARKS_INSET_MM, y: b.y + MARKS_INSET_MM, w: b.w - 2 * MARKS_INSET_MM, h: b.h - 2 * MARKS_INSET_MM };
-    };
-    const refusal = nestRefusal(nest(unitsOf(interaction.effectiveScene, ids, expand), areaIn(interaction.effectiveScene, doc.artboard, expand), gapMm, allowTurn), allowTurn);
-    if (refusal) {
-      setError(refusal);
-      return false;
-    }
-    setError(null);
-    interaction.transformEach(`nest:${[...ids].sort((p, q) => p - q).join(",")}`, (sc, now) => {
-      if (!now.artboard) return [];
-      const r = nest(unitsOf(sc, ids, now.expand), areaIn(sc, now.artboard, now.expand), gapMm, allowTurn);
-      return nestRefusal(r, allowTurn) ? [] : r.moves;
-    });
-    return true;
-  };
-  const shapeTools: ShapeTool[] = [
-    { label: "Offset…", disabled: noSelection, onClick: () => setShapeTool("offset") },
-    { label: "Weed box…", disabled: noSelection, onClick: () => setShapeTool("weed") },
-    { label: "Copies…", disabled: noSelection, onClick: () => setShapeTool("copies") },
-    // Replaces the selection, so what is selected afterwards is the one welded Path.
-    { label: "Weld", disabled: noSelection, onClick: () => edit(async () => selectAdded(await ipc.weld({ ids: selected }))) },
-    { label: "To path", disabled: noSelection, onClick: () => edit(() => ipc.convertToPath({ ids: selected })) },
-    { label: "Duplicate", disabled: noSelection, onClick: duplicate },
-    { label: "Flip horizontal", disabled: noSelection, onClick: () => flip("x") },
-    { label: "Flip vertical", disabled: noSelection, onClick: () => flip("y") },
-    { label: "Nest…", disabled: unitCount === 0 ? "Select the pieces to nest" : null, onClick: () => setShapeTool("nest") },
-  ];
-  const selectionNote = `${unitCount} piece${unitCount === 1 ? "" : "s"} selected`;
-
   const onImportFile = (file: File) => {
-    edit(async () => {
+    void edit(async () => {
       const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
       const [, skipped] = (await ipc.importSvg({ bytes, parent: root })) as [unknown, string[]];
       if (skipped.length > 0) setError(`Imported with ${skipped.length} element(s) skipped: ${skipped.join(", ")}`);
+    }).then((ok) => {
+      if (ok) fitContentNow.current();
     });
   };
 
@@ -776,246 +534,457 @@ export function App() {
     });
 
   const onTraceInsert = (svg: string) => {
-    edit(async () => {
+    void edit(async () => {
       const bytes = Array.from(new TextEncoder().encode(svg));
       const [, skipped] = (await ipc.importSvg({ bytes, parent: root })) as [unknown, string[]];
       if (skipped.length > 0) setError(`Inserted with ${skipped.length} element(s) skipped: ${skipped.join(", ")}`);
+    }).then((ok) => {
+      if (ok) fitContentNow.current();
     });
     setTracePath(null);
   };
 
-  // The layers tree and the selection's properties. The classic layout docks them on the right;
-  // the simple one puts them behind the dock's Objects tab.
-  const objects = (
-    <>
-        <LayersPanel
-          doc={doc}
-          selected={selected}
-          onSelect={(id, shiftKey) => setSelected((prev) => (shiftKey ? toggleId(prev, id) : [id]))}
-        />
-        <PropertiesPanel
-          bounds={selectedBounds}
-          onChangeX={(v) => commitAxis("x", v)}
-          onChangeY={(v) => commitAxis("y", v)}
-          onChangeW={(v) => commitScale("w", v)}
-          onChangeH={(v) => commitScale("h", v)}
-          unitCount={unitCount}
-          distributeBlocked={distributeBlocked}
-          editsLocked={lockReason(interaction.editsLock)}
-          onAlign={align}
-          onDistribute={distribute}
-          cutLineType={cutLineType}
-          onChangeCutLineType={setCutLineType}
-          materialPreset={materialPreset}
-          effectiveMaterial={effectiveMaterial}
-          presets={presets}
-          onChangeMaterialPreset={setMaterialPreset}
-          onEditText={textSelected ? () => setTextOpen(textSelected) : null}
-        />
-    </>
-  );
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      const typing = t !== null && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable || t.closest("[role='dialog'], [role='menu']") !== null);
+      if (typing) return;
+      const key = e.key.toLowerCase();
+      const mod = e.metaKey || e.ctrlKey;
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (selected.length === 0) return;
+        e.preventDefault();
+        deleteSelected();
+        return;
+      }
+      if (mod && key === "z") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          if (history.can_redo) edit(() => ipc.redo());
+        } else if (history.can_undo) {
+          edit(() => ipc.undo());
+        }
+        return;
+      }
+      if (mod && key === "u") {
+        e.preventDefault();
+        if (selected.length >= 2) onBooleanOp("Union");
+        return;
+      }
+      // Cmd/Ctrl+A is the webview's select-all, which highlights every label in the window.
+      // The workspace is the shapes the canvas already drew, in that order. A node listed under
+      // two parents is taken once. Shift and Alt stay free — AltGr types through Ctrl+Alt.
+      // A field, a dialog and a menu already returned above and keep the chord.
+      if (mod && key === "a" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        window.getSelection()?.removeAllRanges();
+        setSelected([...new Set(scene.nodes.map((node) => node.id))]);
+        return;
+      }
+      // Option on macOS and AltGr change `e.key` (Option+S is "ß"), so the physical key is `e.code`.
+      if (mod && e.altKey && e.code === "KeyS") {
+        e.preventDefault();
+        if (selected.length >= 2) onBooleanOp("Subtract");
+        return;
+      }
+      if (mod && e.altKey && e.code === "KeyI") {
+        e.preventDefault();
+        if (selected.length >= 2) onBooleanOp("Intersect");
+        return;
+      }
+      if (mod && e.altKey && e.code === "KeyE") {
+        e.preventDefault();
+        if (selected.length >= 2) onBooleanOp("Exclude");
+        return;
+      }
+      if (mod) return;
+      if (e.shiftKey && key === "t") {
+        e.preventDefault();
+        onTrace();
+        return;
+      }
+      if (key === "v") setTool("select");
+      else if (key === "r") {
+        void edit(() => ipc.addPrimitive({ parent: root, kind: { Rect: { w: 20, h: 20 } } })).then((ok) => {
+          if (ok) fitContentNow.current();
+        });
+      } else if (key === "e") {
+        void edit(() => ipc.addPrimitive({ parent: root, kind: { Ellipse: { rx: 10, ry: 10 } } })).then((ok) => {
+          if (ok) fitContentNow.current();
+        });
+      } else if (key === "t") setTextOpen(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [scene, selected, edit, deleteSelected, history.can_undo, history.can_redo, onBooleanOp, onTrace, root]);
+
+  const cutting = status.actions.cancel || statuses.some((row) => row.status.actions.cancel);
+  const selectionSize = selectionBounds(interaction.effectiveScene, selected);
+
+  const surface = jobSurface(status, job.tracking);
+  // Leaving the swap drops the chip. Set during render so the bar and the chip never both show.
+  if (surface !== "swap" && swapCollapsed) setSwapCollapsed(false);
+  const place = placeOf(cutter.device, machines, hosts);
+  const jobRunning = job.tracking && jobIsActive(status.phase);
+  const viewJob = () => {
+    if (surface === "swap") setSwapCollapsed(false);
+    setExpandJob((n) => n + 1);
+  };
+  useEffect(() => {
+    if (expandJob === 0) return;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById("job-surface")?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [expandJob]);
+
+  const reportPick = (info: ipc.DeviceInfo) => {
+    void cutter.pick(info).catch((e) => setError(ipc.ipcErrorMessage(e)));
+  };
 
   return (
+    <TooltipProvider>
+    {/* Inline height and grid tracks, not `h-full`/`flex-1`: a percentage height that does not
+        resolve collapses the middle row to 0, the canvas reports a 1px bitmap, and fit never runs. */}
     <div
+      className="bg-background text-foreground"
       style={{
         display: "grid",
-        gridTemplateRows: layout === "simple" ? "auto 1fr auto auto" : "auto 1fr auto",
-        gridTemplateColumns: layout === "simple" ? "auto 1fr 400px" : "auto 1fr 280px",
+        // A fixed rail. An `auto` first column absorbs the min-content of the bars that span
+        // every column, and the canvas then shrinks until a handle's hit radius covers the
+        // middle of a small shape.
+        gridTemplateRows: "auto minmax(0, 1fr) auto",
+        gridTemplateColumns: "64px minmax(0, 1fr) 320px",
         height: "100%",
+        minHeight: 0,
       }}
     >
-      <div style={{ gridColumn: "1 / -1", gridRow: "1" }}>
-        <TopBar
-          machines={machines}
-          currentMachineId={doc?.machine?.id ?? null}
-          onSelectMachine={(id) => edit(() => ipc.setMachine({ machineId: id }))}
-          onNew={() =>
-            run(async () => {
-              if (doc && (doc.nodes[doc.root]?.children.length ?? 0) > 0 && !window.confirm("Discard the current design and start a new one?")) return;
-              await replaceWith(() => ipc.newDoc());
-              setLastPath(null);
-              setSelected([]);
-              interaction.requestFit();
-            })
-          }
-          onSave={() =>
-            run(async () => {
-              const p = await ipc.pickSavePath(lastPath ?? undefined);
-              if (p) {
-                await ipc.saveProject({ path: p });
-                setLastPath(p);
-              }
-            })
-          }
-          // In a browser Open lists what is saved on the Pi (`PiFilesDialog`), which calls `openPath`.
-          onOpen={() => (isWeb() ? setPiFilesOpen(true) : run(async () => {
+      <div style={{ gridColumn: "1 / -1", minWidth: 0 }}>
+      <TopBar
+        canUndo={history.can_undo}
+        canRedo={history.can_redo}
+        onUndo={() => edit(() => ipc.undo())}
+        onRedo={() => edit(() => ipc.redo())}
+        onImportFile={onImportFile}
+        onTrace={onTrace}
+        onSave={() =>
+          run(async () => {
+            const p = await ipc.pickSavePath();
+            if (p) {
+              await ipc.saveProject({ path: p });
+              setLastPath(p);
+            }
+          })
+        }
+        onOpen={() =>
+          run(async () => {
             const p = await ipc.pickOpenPath();
-            if (p) await openPath(p);
-          }))}
-          onDownload={isWeb() ? () =>
-            run(async () => {
-              const name = lastPath ?? (await ipc.pickSavePath());
-              if (!name) return;
-              await ipc.saveProject({ path: name });
-              setLastPath(name);
-              download(name);
-            }) : undefined}
-          onServer={isWeb() ? () => setServerOpen(true) : undefined}
-          updateAvailable={updateAvailable}
-          onReload={() =>
-            run(async () => {
-              await loadDocument(lastPath!);
-              setSelected([]);
+            if (p) {
+              // Held for the whole load, not cleared before it: the backend has replaced the
+              // document by the time loadProject resolves, and a commit settling in between would
+              // drain into it (CodeRabbit on #301), as would an edit made while it loads.
+              await loadDocument(p);
+              setLastPath(p);
+              setSelected([]); // loaded doc may not contain the old ids
               interaction.requestFit();
-            })
-          }
-          canReload={lastPath !== null}
-          onUndo={() => edit(() => ipc.undo())}
-          onRedo={() => edit(() => ipc.redo())}
-          onImportFile={onImportFile}
-          onCut={() => setCutOpen(true)}
-          onTrace={onTrace}
-          onPrintCut={() => setPrintCutOpen(true)}
-          onUsageLog={() => setUsageOpen(true)}
-          layout={layout}
-          onToggleLayout={toggleLayout}
-        />
+            }
+          })
+        }
+        onReload={() =>
+          run(async () => {
+            await loadDocument(lastPath!);
+            setSelected([]);
+            interaction.requestFit();
+          })
+        }
+        canReload={lastPath !== null}
+        unit={unit}
+        onUnit={setUnit}
+        appearance={theme.appearance}
+        appearanceReady={theme.ready}
+        onAppearance={theme.setAppearance}
+        device={cutter.device}
+        profileId={doc?.machine?.id ?? null}
+        machines={machines}
+        devices={devices}
+        hosts={hosts}
+        phase={status.phase}
+        onPick={reportPick}
+        onRefreshDevices={() => {
+          void refreshDevices();
+        }}
+        onSend={() => setCutOpen(true)}
+        extraMenus={fork.menu}
+      />
       </div>
-      {/* Every area names its column: an area that set only its row (the dock) was placed first by
-          CSS grid's auto-placement and took the first column, pushing the tool rail and canvas
-          right of it. */}
-      <div style={{ gridColumn: "1", gridRow: layout === "simple" ? "2 / 4" : "2", display: "grid", minHeight: 0 }}>
       <ToolRail
         tool={tool}
         selectionCount={selected.length}
         onSelectTool={setTool}
-        onAddText={() => setTextOpen("new")}
+        onAddRect={() => {
+          void edit(() => ipc.addPrimitive({ parent: root, kind: { Rect: { w: 20, h: 20 } } })).then((ok) => {
+            if (ok) interaction.requestFitContent();
+          });
+        }}
+        onAddEllipse={() => {
+          void edit(() => ipc.addPrimitive({ parent: root, kind: { Ellipse: { rx: 10, ry: 10 } } })).then((ok) => {
+            if (ok) interaction.requestFitContent();
+          });
+        }}
+        onAddText={() => setTextOpen(true)}
+        onTrace={onTrace}
         onBoolean={onBooleanOp}
         onDelete={deleteSelected}
-        shapeTools={shapeTools}
       />
-      </div>
       {/* The wrapper is what lets the canvas fill its grid cell: a canvas sized 100% directly in
           the grid adds its intrinsic 300×150 to the track minimum and never shrinks. `data-view`
           lets e2e turn document mm into page px, since the canvas's pixels are unreadable there. */}
-      <div style={{ gridColumn: "2", gridRow: "2", position: "relative", minWidth: 0, minHeight: 0, overflow: "hidden" }}>
+      <div style={{ position: "relative", minWidth: 0, minHeight: 0, overflow: "hidden" }}>
         <canvas
           ref={canvasRef}
           data-testid="design-canvas"
           data-view={`${interaction.view.scale} ${interaction.view.tx} ${interaction.view.ty}`}
-          style={{ position: "absolute", inset: 0, width: "100%", height: "100%", display: "block", background: "var(--workspace)", touchAction: "none" }}
+          className="absolute inset-0 block h-full w-full bg-canvas"
+          style={{ touchAction: "none" }}
+          onDoubleClick={fork.onCanvasDoubleClick}
           {...interaction.handlers}
-          // The second click of a double-click has already selected what is under it.
-          onDoubleClick={() => { if (textSelected) setTextOpen(textSelected); }}
         />
+        {rulers ? <Rulers view={interaction.view} size={interaction.size} unit={unit} /> : null}
+        {doc ? (
+          <ZoomControls
+            zoomPercent={zoomPercent(interaction.view)}
+            rulers={rulers}
+            onZoomOut={interaction.zoomOut}
+            onZoomIn={interaction.zoomIn}
+            onFitMat={interaction.requestFit}
+            onFitContent={interaction.requestFitContent}
+            onToggleRulers={() => setRulers((on) => !on)}
+          />
+        ) : null}
+        {doc && countShapes(doc) === 0 ? (
+          <EmptyCanvas
+            onImportFile={onImportFile}
+            onTrace={onTrace}
+            editsLocked={lockReason(interaction.editsLock)}
+            onAddRect={() => {
+              void edit(() => ipc.addPrimitive({ parent: root, kind: { Rect: { w: 20, h: 20 } } })).then((ok) => {
+                if (ok) interaction.requestFitContent();
+              });
+            }}
+          />
+        ) : null}
       </div>
-      {layout === "simple" ? (
-        <SimpleDock
-          doc={doc}
-          docMachineId={doc?.machine?.id ?? null}
+      <aside className="flex min-h-0 flex-col border-l border-border bg-panel">
+        <Tabs value={rightTab} onValueChange={setRightTab} className="flex min-h-0 flex-1 flex-col gap-0">
+          <TabsList className="m-2 grid h-8 grid-cols-3 bg-background p-0.5">
+            <TabsTrigger value="layers" className="h-7 gap-1.5 text-xs"><Layers className="size-3.5" aria-hidden />Layers</TabsTrigger>
+            <TabsTrigger value="properties" className="h-7 gap-1.5 text-xs"><SlidersHorizontal className="size-3.5" aria-hidden />Properties</TabsTrigger>
+            <TabsTrigger value="devices" className="h-7 gap-1.5 text-xs">
+              <Cpu className="size-3.5" aria-hidden />
+              Devices
+              {cutting ? <span className="size-1.5 rounded-full bg-success" aria-hidden /> : null}
+            </TabsTrigger>
+          </TabsList>
+          <TabsContent value="layers" className="mt-0 min-h-0 flex-1 overflow-auto">
+            <LayersPanel
+              doc={doc}
+              grouping={grouping}
+              theme={theme.resolved}
+              presets={presetLookup}
+              materials={materialsByNode}
+              selected={selected}
+              editsLocked={lockReason(interaction.editsLock)}
+              onSelect={(id, shiftKey) => setSelected((prev) => (shiftKey ? toggleId(prev, id) : [id]))}
+              onSelectShapes={(ids, shiftKey) => setSelected((prev) => (shiftKey ? ids.reduce(toggleId, prev) : ids))}
+              onToggleCut={setCutLineTypeFor}
+              onReorder={(id, newIndex) => edit(() => ipc.reorder({ id, newIndex }))}
+            />
+          </TabsContent>
+          <TabsContent value="properties" className="mt-0 min-h-0 flex-1 overflow-auto">
+            <PropertiesPanel
+              bounds={selectedBounds}
+              onChangeX={(v) => commitAxis("x", v)}
+              onChangeY={(v) => commitAxis("y", v)}
+              onChangeW={(v) => commitScale("w", v)}
+              onChangeH={(v) => commitScale("h", v)}
+              rotation={rotation}
+              onChangeRotation={commitRotation}
+              unit={unit}
+              unitCount={unitCount}
+              distributeBlocked={distributeBlocked}
+              editsLocked={lockReason(interaction.editsLock)}
+              onAlign={align}
+              onDistribute={distribute}
+              cutLineType={cutLineType}
+              onChangeCutLineType={setCutLineType}
+              materialPreset={materialPreset}
+              effectiveMaterial={effectiveMaterial}
+              presets={presets}
+              onChangeMaterialPreset={setMaterialPreset}
+              machines={machines}
+              machineId={doc?.machine?.id ?? null}
+              onDesignFor={designFor}
+              faintVinyl={doc ? selectionHasFaintVinyl(doc.nodes, selected) : false}
+              nothingSelected={selected.length === 0}
+              selectionKey={selected.slice().sort((a, b) => a - b).join(",")}
+              documentInfo={doc ? { matLabel, passLabel: passFactLabel(grouping), passCount, objectCount: countShapes(doc) } : null}
+            />
+          </TabsContent>
+          <TabsContent value="devices" className="mt-0 min-h-0 flex-1 overflow-auto">
+            <DevicesTab
+              devices={devices}
+              hosts={hosts}
+              statuses={statuses}
+              stale={stale}
+              listError={deviceListError}
+              active={cutter.device}
+              machines={machines}
+              tracking={job.tracking}
+              status={status}
+              onPick={reportPick}
+              onDisconnect={() => { void cutter.disconnect(); }}
+              onRefresh={() => { void refreshDevices(); }}
+              onViewJob={viewJob}
+              onJobCancel={job.cancel}
+              onJobResume={job.resume}
+              onJobConfirm={job.confirmPassDone}
+              onError={setError}
+            />
+          </TabsContent>
+        </Tabs>
+        {surface !== "hidden" && surface !== "swap" ? (
+          <JobPanel
+            key={surface}
+            status={status}
+            snapshot={job.snapshot}
+            surface={surface}
+            place={place}
+            theme={theme.resolved}
+            offlineHost={job.offlineHost}
+            offlineSeconds={job.offlineSeconds}
+            onCancel={job.cancel}
+            onResume={job.resume}
+            onConfirm={job.confirmPassDone}
+            onStartAgain={() => setCutOpen(true)}
+            onDismiss={job.dismiss}
+            expandToken={expandJob}
+          />
+        ) : null}
+      </aside>
+      <div style={{ gridColumn: "1 / -1", minWidth: 0 }} className="flex min-w-0 flex-col">
+      {surface === "swap" && !swapCollapsed ? (
+        <SwapBar
           status={status}
-          refreshDeviceState={refreshDeviceState}
-          onError={setError}
-          onConvertMachine={(machineId) => edit(() => ipc.setMachine({ machineId }))}
-          onOpenCutDialog={() => setCutOpen(true)}
-          objects={objects}
-          gridRow="2 / 4"
-          scene={scene}
-          onJobEdit={(call) => void edit(call)}
-          onMuted={setMutedIds}
-          onOpenPrintCut={() => setPrintCutOpen(true)}
+          snapshot={job.snapshot}
+          cutter={place.cutter}
+          theme={theme.resolved}
+          offlineHost={job.offlineHost}
+          offlineSeconds={job.offlineSeconds}
+          onCancel={job.cancel}
+          onResume={job.resume}
+          onConfirm={job.confirmPassDone}
+          onCollapse={() => setSwapCollapsed(true)}
         />
-      ) : (
-        <div style={{ gridColumn: "3", gridRow: "2", display: "grid", gridTemplateRows: "1fr 1fr", borderLeft: "1px solid var(--border)", minHeight: 0 }}>
-          {objects}
-        </div>
-      )}
-      {layout === "simple" ? (
-        <div style={{ gridRow: "3", gridColumn: "2 / 3" }}>
-          <ColorPalette disabledReason={paletteDisabled} onPick={setStrokeColor} active={selectionStrokes} />
-        </div>
       ) : null}
-      <div style={{ gridColumn: "1 / -1", gridRow: layout === "simple" ? "4" : "3" }}>
-        <StatusBar
-          machine={doc?.machine ?? null}
-          artboard={doc?.artboard ?? null}
-          error={error}
-          status={status}
-          zoomPercent={doc ? zoomPercent(interaction.view) : null}
-          cursor={interaction.cursor}
-          onZoom={zoom}
-          canZoomSelection={selected.length > 0}
-        />
+      <StatusBar
+        device={cutter.device}
+        profile={doc?.machine ?? null}
+        machines={machines}
+        hosts={hosts}
+        mat={doc && mat ? {
+          kind: offeredKind(matKind, doc.machine?.id ?? null),
+          kinds: matKindsFor(doc.machine?.id ?? null),
+          rollLengthMm,
+          onKind: (kind) => {
+            setMatKind(kind);
+            fork.syncMedia(matBounds(offeredKind(kind, doc.machine?.id ?? null), doc.machine?.width_mm ?? doc.artboard.w, rollLengthMm));
+          },
+          onRollLength: (mm) => {
+            setRollLengthMm(clampRollLength(mm));
+            fork.syncMedia(matBounds(offeredKind(matKind, doc.machine?.id ?? null), doc.machine?.width_mm ?? doc.artboard.w, clampRollLength(mm)));
+          },
+        } : null}
+        status={status}
+        zoomPercent={doc ? zoomPercent(interaction.view) : null}
+        cursor={interaction.cursor}
+        selection={selectionSize}
+        unit={unit}
+        hideJobEcho={surface !== "hidden"}
+        leading={demoStatesOn ? <DemoMenu onError={setError} remember={job.remember} /> : null}
+        trailing={surface === "swap" && swapCollapsed ? (
+          <SwapChip
+            status={status}
+            snapshot={job.snapshot}
+            theme={theme.resolved}
+            offline={job.offlineHost !== null}
+            onExpand={viewJob}
+          />
+        ) : jobRunning ? (
+          <JobStatusChip
+            status={status}
+            snapshot={job.snapshot}
+            theme={theme.resolved}
+            offline={job.offlineHost !== null}
+            onActivate={viewJob}
+          />
+        ) : null}
+      />
       </div>
+    </div>
       {cutOpen && doc ? (
-        <CutDialog
+        <SendSheet
           scene={scene}
           artboard={doc.artboard}
           docMachineId={doc.machine?.id ?? null}
+          machines={machines}
           status={status}
-          refreshDeviceState={refreshDeviceState}
-          onConvertMachine={(machineId) => edit(() => ipc.setMachine({ machineId }))}
-          mirror={doc.job?.mirror ?? false}
-          onMirror={(on) => void edit(() => ipc.setMirror(on))}
+          devices={devices}
+          hosts={hosts}
+          statuses={statuses}
+          listError={deviceListError}
+          refreshDevices={() => { void refreshDevices(); }}
+          connected={cutter.device}
+          onConnect={cutter.pick}
+          onDisconnect={cutter.disconnect}
+          onReconnect={cutter.reconnect}
+          onConvertMachine={designFor}
           onError={setError}
           onClose={() => setCutOpen(false)}
+          onJobAccepted={job.remember}
+          weed={cutWeed}
+          onWeedChange={setCutWeed}
+          theme={theme.resolved}
+          unit={unit}
+          grouping={grouping}
+          onGroupingChange={setGrouping}
+          job={doc.job}
+          onJobChanged={refresh}
         />
       ) : null}
-      {printCutOpen ? (
-        <PrintCutDialog onChanged={refresh} onClose={() => setPrintCutOpen(false)} />
-      ) : null}
-      {usageOpen ? <UsageLogDialog onClose={() => setUsageOpen(false)} /> : null}
-      {piFilesOpen ? (
-        <PiFilesDialog
-          onOpen={(name) => {
-            setPiFilesOpen(false);
-            void run(() => openPath(name));
-          }}
-          onClose={() => setPiFilesOpen(false)}
-        />
-      ) : null}
-      {serverOpen ? <ServerDialog onClose={() => setServerOpen(false)} /> : null}
       {tracePath !== null ? (
         <TraceDialog path={tracePath} onInsert={onTraceInsert} onClose={() => setTracePath(null)} />
       ) : null}
-      {shapeTool === "offset" ? (
-        <ShapeToolDialog
-          form={OFFSET_FORM}
-          note={selectionNote}
-          onApply={(r) => edit(async () => selectAdded(await ipc.offsetShapes({ ids: selected, ...r })))}
-          onClose={() => setShapeTool(null)}
-        />
-      ) : null}
-      {shapeTool === "weed" ? (
-        <ShapeToolDialog
-          form={WEED_FORM}
-          note={selectionNote}
-          onApply={(r) => edit(async () => selectAdded(await ipc.weedBox({ ids: selected, ...r })))}
-          onClose={() => setShapeTool(null)}
-        />
-      ) : null}
-      {shapeTool === "nest" ? (
-        <ShapeToolDialog form={NEST_FORM} note={`${selectionNote}, packed across the media from its top`} onApply={onNest} onClose={() => setShapeTool(null)} />
-      ) : null}
-      {shapeTool === "copies" ? (
-        <ShapeToolDialog
-          form={COPIES_FORM}
-          note={selectionNote}
-          onApply={(r) => edit(async () => { await ipc.arrayCopies({ ids: selected, ...r }); })}
-          onClose={() => setShapeTool(null)}
-        />
-      ) : null}
-      {textOpen !== null ? (
+      {textOpen ? (
         <TextDialog
-          editing={textOpen === "new" ? undefined : textOpen}
           onSubmit={(t) =>
-            textOpen === "new"
-              ? edit(async () => selectAdded(await ipc.addText({ parent: root, family: t.family, sizeMm: t.sizeMm, text: t.text })))
-              : edit(() => ipc.updateText({ id: textOpen.id, family: t.family, sizeMm: t.sizeMm, text: t.text }))
+            edit(() => ipc.addText({ parent: root, family: t.family, sizeMm: t.sizeMm, text: t.text })).then((ok) => {
+              if (ok) interaction.requestFitContent();
+              return ok;
+            })
           }
-          onClose={() => setTextOpen(null)}
+          onClose={() => setTextOpen(false)}
         />
       ) : null}
-    </div>
+      {fork.dialogs}
+    {/* Top-right, and no wider than the viewport. A bottom-centred toast sits on the
+        sheet footer and, wider than the window, is cut off at the left edge. */}
+    <Toaster
+      position="top-right"
+      theme={theme.resolved}
+      offset={{ top: "148px", right: "16px" }}
+      mobileOffset={{ top: "16px", right: "16px" }}
+      style={{ "--width": "min(356px, calc(100vw - 32px))" } as CSSProperties}
+    />
+    </TooltipProvider>
   );
 }

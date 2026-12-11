@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The colour names the fork's dialogs were written against, mapped onto upstream's theme so they
+   follow light and dark with the rest of the window. `--muted` is not among them: upstream uses it
+   as a fill, so the dialogs say `--muted-foreground` for their quiet text instead. */
+:root {
+  --workspace: var(--background);
+  --text: var(--foreground);
+  --cut: var(--destructive);
+  --ready: var(--success);
+}

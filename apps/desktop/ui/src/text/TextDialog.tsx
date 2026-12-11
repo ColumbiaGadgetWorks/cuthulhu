@@ -6,7 +6,7 @@ import { fontsLoaded, readTextDraft, selectFamily, type FontListState, type Text
 const panelStyle: CSSProperties = {
   position: "fixed",
   inset: 0,
-  background: "rgba(0,0,0,0.5)",
+  background: "var(--scrim)",
   display: "flex",
   alignItems: "center",
   justifyContent: "center",
@@ -16,7 +16,6 @@ const panelStyle: CSSProperties = {
 const dialogStyle: CSSProperties = {
   background: "var(--panel)",
   border: "1px solid var(--border)",
-  color: "var(--text)",
   padding: 16,
   width: 360,
   maxWidth: "calc(100vw - 32px)",
@@ -27,7 +26,6 @@ const dialogStyle: CSSProperties = {
 
 const btn: CSSProperties = {
   background: "var(--panel)",
-  color: "var(--text)",
   border: "1px solid var(--border)",
   padding: "4px 10px",
   cursor: "pointer",
@@ -94,7 +92,7 @@ export function TextDialog({ editing, onSubmit, onClose }: {
         <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
           <span style={{ flex: 1 }}>Size (letter height)</span>
           <input type="number" aria-label="Text size" min={0} step={1} value={size} onChange={(e) => setSize(e.target.value)} style={{ ...field, width: 80 }} />
-          <span style={{ color: "var(--muted)" }}>mm</span>
+          <span style={{ color: "var(--muted-foreground)" }}>mm</span>
         </label>
 
         {fonts.kind === "loading" && <span style={{ fontSize: 12 }}>Listing fonts…</span>}
@@ -102,7 +100,7 @@ export function TextDialog({ editing, onSubmit, onClose }: {
           <span style={{ fontSize: 12 }}>No fonts were found on this system</span>
         )}
         {fonts.kind === "error" && (
-          <span style={{ fontSize: 12, color: "var(--cut)" }}>{fonts.message}</span>
+          <span className="text-xs text-destructive">{fonts.message}</span>
         )}
         {fonts.kind === "ready" && (
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>

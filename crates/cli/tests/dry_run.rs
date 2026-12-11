@@ -32,7 +32,7 @@ fn multi_pass_dry_run_parks_between_passes_like_the_device_manager() {
     </svg>"##;
     // Planned through the one entry point every mode uses since #148, preflight included.
     let puma = driver_for("puma").expect("registry id");
-    let plan = plan_cut_from_svg(svg, puma.as_ref(), &Settings::default(), cutplan::Grouping::Color, &[], &[], false).unwrap();
+    let plan = plan_cut_from_svg(svg, puma.as_ref(), &Settings::default(), cutplan::Grouping::Color, &[], &[], false, None).unwrap();
     let passes = &plan.passes;
     assert_eq!(passes.len(), 2);
 
@@ -80,7 +80,7 @@ fn cameo1_dry_run_refuses_past_its_reach_and_feeds_past_every_pass() {
         <path d="M0 10 L20 10" stroke="#00ff00" fill="none"/>
     </svg>"##;
     let cameo1 = driver_for("cameo1").expect("registry id");
-    let plan = plan_cut_from_svg(svg, cameo1.as_ref(), &Settings::default(), cutplan::Grouping::Color, &[], &[], false).unwrap();
+    let plan = plan_cut_from_svg(svg, cameo1.as_ref(), &Settings::default(), cutplan::Grouping::Color, &[], &[], false, None).unwrap();
     let passes = &plan.passes;
     assert_eq!(passes.len(), 2);
     let mut stream = Vec::new();

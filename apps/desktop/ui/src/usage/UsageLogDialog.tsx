@@ -123,7 +123,7 @@ export function UsageLogDialog({ onClose }: { onClose: () => void }) {
           </button>
         </div>
         {exported !== null ? (
-          <div role="status" style={{ fontSize: 12, color: exported.ok ? "var(--muted)" : "var(--cut)" }}>
+          <div role="status" style={{ fontSize: 12, color: exported.ok ? "var(--muted-foreground)" : "var(--cut)" }}>
             {exported.text}
           </div>
         ) : null}
@@ -131,11 +131,11 @@ export function UsageLogDialog({ onClose }: { onClose: () => void }) {
         {log.kind === "loading" ? <span style={{ fontSize: 12 }}>Reading the usage log…</span> : null}
         {log.kind === "error" ? <span style={{ fontSize: 12, color: "var(--cut)" }}>{log.message}</span> : null}
         {log.kind === "ready" && log.entries.length === 0 ? (
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>No cuts have been logged on this computer yet.</span>
+          <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>No cuts have been logged on this computer yet.</span>
         ) : null}
         {log.kind === "ready" && log.entries.length > 0 ? (
           <>
-            <div style={{ fontSize: 12, color: "var(--muted)" }}>
+            <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
               {log.entries.length === SHOWN
                 ? `Totals over the newest ${SHOWN} jobs; Export CSV has the whole log.`
                 : `Totals over all ${log.entries.length} logged job${log.entries.length === 1 ? "" : "s"}.`}
