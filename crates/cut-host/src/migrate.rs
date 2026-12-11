@@ -123,16 +123,24 @@ fn fresh_token() -> Result<String, MigrateError> {
 }
 
 /// Atomically, with the file readable by its owner only: it now holds a secret that lets a client
-/// move a blade.
+/// move a blade. The owner is the original file's, not whoever ran this: run with `sudo`, a
+/// root-owned 0600 file is one the daemon's own `cuthulhu` account can no longer read.
 fn write_secret(path: &Path, text: &str) -> Result<(), MigrateError> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let tmp = dir.join(format!(".{}.migrating", path.file_name().and_then(|n| n.to_str()).unwrap_or("cutd.toml")));
     std::fs::write(&tmp, text).map_err(|e| MigrateError(format!("writing {}: {e}", tmp.display())))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| MigrateError(format!("restricting {}: {e}", tmp.display())))?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let restrict = || -> std::io::Result<()> {
+            let original = std::fs::metadata(path)?;
+            std::os::unix::fs::chown(&tmp, Some(original.uid()), Some(original.gid()))?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        };
+        if let Err(e) = restrict() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MigrateError(format!("giving {} the original's owner: {e}", tmp.display())));
+        }
     }
     std::fs::rename(&tmp, path).map_err(|e| MigrateError(format!("replacing {}: {e}", path.display())))
 }

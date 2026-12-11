@@ -50,8 +50,9 @@ What changed for a running install when the fork was synced with upstream, and h
 
 - **Cut Host sign-in is back.** A Pi set up while the fork had no tokens has a `cutd.toml` with no
   `[tokens]` table, and the daemon now refuses to start on it. Run
-  `sudo cuthulhu-cutd migrate-tokens` (see `docs/cut-host.md`): it backs the file up, adds a
-  `[tokens]` entry with a fresh random token and prints it. Each desktop then pairs again once with
+  `sudo cuthulhu-cutd migrate-tokens --config /etc/cuthulhu/cutd.toml` (see `docs/cut-host.md`):
+  it backs the file up, adds a `[tokens]` entry with a fresh random token, keeps the file's owner,
+  and prints the token. Running it again changes nothing. Each desktop then pairs again once with
   that token. A desktop's `hosts.json` entries saved without a token load as "pair again".
 - **Projects** keep manifest version 3. Upstream is at version 2; if upstream ever ships its own
   version 3 the fork must renumber its step, not reuse the number.

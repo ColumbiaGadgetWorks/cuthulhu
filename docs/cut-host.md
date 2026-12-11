@@ -295,13 +295,13 @@ For a while this fork's Cut Host had no tokens, and a host set up then has a `cu
 file. One command fixes it, and running it again changes nothing:
 
 ```sh
-sudo -u cuthulhu cuthulhu-cutd migrate-tokens --config /etc/cuthulhu/cutd.toml
+sudo cuthulhu-cutd migrate-tokens --config /etc/cuthulhu/cutd.toml
 sudo systemctl restart cuthulhu-cutd
 ```
 
 It copies the file to `cutd.toml.bak-pre-tokens` (numbered if that exists), adds a `[tokens]` table
-with one client, `desktops`, and a fresh random token, makes the file readable by its owner only,
-and prints the token. A file whose old top-level `token = "..."` line is still there keeps that
+with one client, `desktops`, and a fresh random token, makes the file readable by its owner only
+(still `cuthulhu`, even when run with `sudo`), and prints the token. A file whose old top-level `token = "..."` line is still there keeps that
 token instead, so desktops that hold it need nothing new. Each desktop then pairs with the host
 once more (Devices → the host → Pair again) using the printed token; until then it shows the host
 as needing pairing, and its other hosts are unaffected.

@@ -265,6 +265,26 @@ Source-derived from inkscape-silhouette `Graphtec.py` L1535-1614 and `render_sil
 - [ ] After a registered job, an unregistered job on fresh media still starts from the media origin
       (the regmark mode does not persist).
 
+## Fork controls in upstream's Send sheet (sync of 2026-12-11, unverified)
+
+The simple dock was dropped for upstream's Send sheet; its controls were moved into the sheet
+(`ui/src/fork/`). Covered headless by vitest; these boxes are for the real window and a cutter.
+- [ ] Preview & cut shows Operator, Mirror, the time estimate and Test cut; the operator typed is
+      in the usage log line of the next cut.
+- [ ] Mirror on replans and the preview shows the design flipped; the cut comes out mirrored, and
+      a project saved and reopened keeps Mirror on.
+- [ ] A cut's pass settings (preset, speed, repeat, order, Output off) are what the sheet starts
+      from the next time it opens on the same project.
+- [ ] On a Cameo 1 each pass row offers Track enhancing and Pen; a pen pass draws, and a
+      track-enhancing pass feeds the media first.
+- [ ] Test cut cuts the 10 mm square at the media's origin with the first pass's settings.
+- [ ] Choosing 12 × 24 in the status bar's mat picker lets a shape below 12 in cut, and 12 × 12
+      refuses it in Preflight.
+- [ ] Tools → Edit text…, Offset…, Copies…, Weld, To path, Flip, Nest…, Print & cut…, Usage log…
+      each work as they did from the simple window. Double-click on a text opens Edit text.
+- [ ] The Pi's browser UI (cuthulhu-web) shows the same shell, Tools → Files on the Pi opens a
+      saved project, and a cut started there runs.
+
 ## Integration review, open on hardware (2026-10-09)
 - [ ] Print & cut on a Cameo 1: is the 9 mm / 1 mm margin applied to the registered cutting area as
       well as the paths? Cut a shape right at the far edge of the marks and check it is not clipped
