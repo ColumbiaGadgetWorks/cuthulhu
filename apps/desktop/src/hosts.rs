@@ -2,7 +2,7 @@
 
 //! The Cut Hosts this desktop has paired with.
 //!
-//! Written atomically, and `0600` since it says which hosts this desktop trusts. Losing it means
+//! Holds a token per host, so the file is `0600` and written atomically. Losing it means
 //! re-pairing every Pi by hand, which is the single most-reported complaint about the
 //! comparable feature in Bambu Studio — persistence being dull and correct is the point.
 
@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 use driver_core::{DeviceInfo, HostId};
 use serde::{Deserialize, Serialize};
 
-/// A `token` field in a file from before sign-in was removed is ignored when read, and gone after
-/// the next save.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedHost {
     pub id: HostId,
     /// What the operator calls it. Free to change without invalidating anything, which is why
@@ -23,6 +21,26 @@ pub struct PairedHost {
     pub address: String,
     /// The certificate fingerprint accepted at pairing. A change is a refusal, never a prompt.
     pub fingerprint: String,
+    /// Defaulted, not required: a host paired while the fork had no sign-in was saved without one,
+    /// and refusing the file would drop every saved host on the next save. An empty token is
+    /// refused by the host, and the operator pairs that host again (FORK.md, Migrations).
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Hand-written rather than derived, mirroring `cut_host::config::Config`: `token` is the secret
+/// that authorizes this desktop to make a blade move, and a derived `Debug` would print it
+/// verbatim into whatever log or panic message formatted a `PairedHost`.
+impl std::fmt::Debug for PairedHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairedHost")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("fingerprint", &self.fingerprint)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -69,7 +87,7 @@ pub fn save(path: &Path, hosts: &[PairedHost]) -> Result<(), HostsError> {
     std::io::Write::write_all(&mut tmp, json.as_bytes())
         .map_err(|e| HostsError::Unwritable(e.to_string()))?;
 
-    // Set on the temp file before the rename, so the file is never briefly world-readable
+    // Set on the temp file before the rename, so the tokens are never briefly world-readable
     // at the destination — and re-applied on every save, since a rewrite would otherwise
     // inherit whatever the temp file's default mode happened to be.
     #[cfg(unix)]
@@ -104,24 +122,6 @@ pub fn load_or_warn(path: Option<&Path>, on_error: impl FnOnce(&HostsError)) -> 
     }
 }
 
-/// The next unused id.
-///
-/// Counts past the highest ever used rather than filling gaps: a saved reference to a host the
-/// operator forgot must not quietly start meaning a different Pi.
-///
-// ponytail: ids are `host-N` because a handful of hosts on one desktop cannot exhaust them and
-// they read well in a log. If hosts ever sync between machines this needs to be random instead,
-// since two desktops would both mint `host-1`.
-pub fn next_id(existing: &[PairedHost]) -> HostId {
-    let highest = existing
-        .iter()
-        .filter_map(|h| h.id.0.strip_prefix("host-"))
-        .filter_map(|n| n.parse::<u32>().ok())
-        .max()
-        .unwrap_or(0);
-    HostId(format!("host-{}", highest + 1))
-}
-
 /// Mark every device as belonging to `id`.
 ///
 /// A Cut Host does not know its own `HostId` — the desktop mints it at pairing and the daemon
@@ -139,6 +139,22 @@ pub fn stamp_host(id: &HostId, devices: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
 mod tests {
     use super::*;
     use driver_core::{DeviceInfo, TransportKind};
+
+    #[test]
+    fn a_host_saved_without_a_token_still_loads_and_keeps_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        std::fs::write(
+            &path,
+            r#"[{"id":"h1","name":"Pi","address":"10.0.0.2:7878","fingerprint":"ab"},
+                {"id":"h2","name":"Shop","address":"10.0.0.3:7878","fingerprint":"cd","token":"t"}]"#,
+        )
+        .unwrap();
+        let hosts = load(&path).unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].token, "");
+        assert_eq!(hosts[1].token, "t");
+    }
 
     fn a_device(instance: &str) -> DeviceInfo {
         DeviceInfo {
@@ -174,7 +190,17 @@ mod tests {
             name: name.into(),
             address: "cuthulhu-pi.local:7878".into(),
             fingerprint: "aa:bb:cc".into(),
+            token: "s3cret".into(),
         }
+    }
+
+    /// A stray `{:?}` in a log or panic message must not leak the token, mirroring
+    /// `cut_host::config::Config`'s hand-written `Debug`.
+    #[test]
+    fn debug_never_prints_the_token() {
+        let debugged = format!("{:?}", a_host("host-1", "Workshop Pi"));
+        assert!(!debugged.contains("s3cret"), "{debugged}");
+        assert!(debugged.contains("<redacted>"), "{debugged}");
     }
 
     #[test]
@@ -187,16 +213,6 @@ mod tests {
         assert_eq!(load(&path).unwrap(), written);
     }
 
-    /// A hosts file saved while sign-in existed must still load, minus its tokens.
-    #[test]
-    fn a_file_from_before_sign_in_was_removed_still_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hosts.json");
-        let old = r#"[{"id":"host-1","name":"Workshop Pi","address":"cuthulhu-pi.local:7878","fingerprint":"aa:bb:cc","token":"s3cret"}]"#;
-        std::fs::write(&path, old).unwrap();
-        assert_eq!(load(&path).unwrap(), vec![a_host("host-1", "Workshop Pi")]);
-    }
-
     /// A user who has never paired anything is not an error state.
     #[test]
     fn a_missing_file_is_no_hosts_rather_than_a_failure() {
@@ -204,7 +220,7 @@ mod tests {
         assert_eq!(load(&dir.path().join("nothing-here.json")).unwrap(), Vec::new());
     }
 
-    /// Which hosts this desktop trusts is not for other users to edit or read. Checked because a
+    /// The file holds every client's token, so it must not be world-readable. Checked because a
     /// mode set at creation is easy to lose to a later rewrite.
     #[cfg(unix)]
     #[test]
@@ -216,7 +232,7 @@ mod tests {
         save(&path, &[a_host("host-1", "Renamed")]).unwrap(); // a rewrite must not widen it
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "hosts.json must stay private: {mode:o}");
+        assert_eq!(mode, 0o600, "hosts.json holds tokens: {mode:o}");
     }
 
     /// A corrupt file must not be silently read as "no hosts paired" — that would look exactly
@@ -227,21 +243,6 @@ mod tests {
         let path = dir.path().join("hosts.json");
         std::fs::write(&path, "{ not json").unwrap();
         assert!(matches!(load(&path), Err(HostsError::Malformed(_))));
-    }
-
-    #[test]
-    fn a_new_id_never_collides_with_one_already_paired() {
-        assert_eq!(next_id(&[]), HostId("host-1".into()));
-        assert_eq!(next_id(&[a_host("host-1", "a")]), HostId("host-2".into()));
-        // A gap left by a forgotten host must not be reused: a stale reference to `host-2`
-        // would silently start meaning a different Pi.
-        assert_eq!(next_id(&[a_host("host-1", "a"), a_host("host-3", "c")]), HostId("host-4".into()));
-    }
-
-    /// An id nobody minted must not derail minting the next one.
-    #[test]
-    fn an_unrecognised_id_shape_does_not_stop_a_new_one() {
-        assert_eq!(next_id(&[a_host("imported-by-hand", "a")]), HostId("host-1".into()));
     }
 
     /// Pairing a Pi is optional. A corrupt `hosts.json` must not be a reason the app refuses to

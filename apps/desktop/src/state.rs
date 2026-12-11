@@ -89,11 +89,6 @@ impl AppState {
         self.editor.commit_minted(|doc, gen| shape_tools::offset_shapes(doc, gen, &ids, distance_mm, union, join))
     }
 
-    pub fn weed_box(&mut self, ids: Vec<NodeId>, margin_mm: f64, line_spacing_mm: Option<f64>)
-        -> Result<Delta, CmdError> {
-        self.editor.commit_minted(|doc, gen| shape_tools::weed_box(doc, gen, &ids, margin_mm, line_spacing_mm))
-    }
-
     pub fn array_copies(&mut self, ids: Vec<NodeId>, cols: u32, rows: u32, gap_x_mm: f64, gap_y_mm: f64)
         -> Result<Delta, CmdError> {
         self.editor.commit_minted(|doc, gen| shape_tools::array_copies(doc, gen, &ids, cols, rows, gap_x_mm, gap_y_mm))
@@ -158,6 +153,14 @@ impl AppState {
 
     pub fn redo(&mut self) -> Option<Delta> {
         self.editor.redo()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.editor.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.editor.can_redo()
     }
 
     /// Imports SVG paths under `parent`, committed as one undoable step. Returns the

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import type { ConfiguredPassDto } from "./cut/viewmodel";
-import { download, invoke, isWeb, serverFileName, uploadPicked } from "./transport";
-import { save as dialogSave, open as dialogOpen } from "@tauri-apps/plugin-dialog";
+import { invoke, isWeb, serverFileName, uploadPicked } from "./transport";
+import { save as dialogSave, open as dialogOpen, confirm as dialogConfirm } from "@tauri-apps/plugin-dialog";
+import type { LengthUnit } from "./length";
+
+export type { LengthUnit };
+// The fork's commands (print & cut, shape tools, usage log, presets location, job settings), kept
+// in their own file so a sync with upstream does not conflict over them.
+export * from "./fork/ipc";
 
 // ponytail: loose types for delta/snapshot payloads until Rust shape mirrors TS
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -36,36 +41,6 @@ export async function addText(args: Args) {
   return invoke("add_text", args);
 }
 
-/** A new contour `distanceMm` around the selection (negative insets), one undo. */
-export async function offsetShapes(args: { ids: number[]; distanceMm: number; union: boolean; join: "Round" | "Miter" | "Bevel" }) {
-  return invoke("offset_shapes", args);
-}
-
-/** A box `marginMm` around the selection, with weed lines `lineSpacingMm` apart (null: none). */
-export async function weedBox(args: { ids: number[]; marginMm: number; lineSpacingMm: number | null }) {
-  return invoke("weed_box", args);
-}
-
-/** The selection repeated into a `cols` × `rows` grid, gaps measured between boxes; one undo. */
-export async function arrayCopies(args: { ids: number[]; cols: number; rows: number; gapXMm: number; gapYMm: number }) {
-  return invoke("array_copies", args);
-}
-
-/** Rewrite a Text node's words, size and family in place; one undo. */
-export async function updateText(args: { id: number; family: string; sizeMm: number; text: string }) {
-  return invoke("update_text", args);
-}
-
-/** Every selected shape (and every shape under a selected container) becomes a Path of its outline. */
-export async function convertToPath(args: { ids: number[] }) {
-  return invoke("convert_to_path", args);
-}
-
-/** The selection unioned into one Path, replacing it; one undo. */
-export async function weld(args: { ids: number[] }) {
-  return invoke("weld", args);
-}
-
 export async function deleteNodes(args: Args) {
   return invoke("delete", args);
 }
@@ -78,13 +53,15 @@ export async function setCutLineType(args: Args) {
   return invoke("set_cut_line_type", args);
 }
 
-/** `rgba` is `0xRRGGBBAA`, the document's `Style` encoding. One undo step for the selection. */
-export async function setStrokeColor(args: { ids: number[]; rgba: number }) {
-  return invoke("set_stroke_color", args);
-}
-
 export async function setMaterialPreset(args: Args) {
   return invoke("set_material_preset", args);
+}
+
+export type HistoryFlags = { can_undo: boolean; can_redo: boolean };
+
+/** The editor's undo stacks. Kept off the document snapshot: that JSON is the project shape (#308). */
+export async function history(): Promise<HistoryFlags> {
+  return invoke("history", {});
 }
 
 export async function undo() {
@@ -135,9 +112,31 @@ export type PairedHostView = {
   id: string;
   name: string;
   address: string;
-  /** Why this host cannot be reached, or null when it can. */
+  /** Why this host cannot be reached, or null when it can. The row prints it. */
   unreachable: string | null;
+  /**
+   * Which program a protocol mismatch names. Null for every other failure.
+   * "host" is the Cut Host; "desktop" is this build of Cuthulhu.
+   */
+  protocol_side: "host" | "desktop" | null;
+  /** Unix millis of the last successful snapshot. Absent until one has landed, and unchanged by a failed dial. */
+  last_seen?: number | null;
 };
+
+/** One remote cutter's cached status. `instance_id` stays snake_case, like `DeviceInfo`. */
+export type CutterStatusView = {
+  host: string;
+  instance_id: string;
+  status: CutStatus;
+};
+
+/** A cutter named beside the aim. `host: null` is a cutter on this computer. */
+export type CutterTarget = { host: string | null; instanceId: string };
+
+function cutterArgs(target?: CutterTarget): Record<string, unknown> {
+  if (!target) return {};
+  return { host: target.host, instanceId: target.instanceId };
+}
 
 export type DeviceError =
   | "Disconnected"
@@ -159,8 +158,8 @@ export type Phase =
 
 /** Mirrors driver_core::CutStatus. The phase says what is happening now; `ended`
  *  says how the last job finished, which no phase can — a finished cut and a
- *  cancelled one both rest on "Idle". Actions say which buttons are legal.
- *  Nothing here needs interpreting, and nothing needs remembering. */
+ *  cancelled one both rest on "Idle". `jobId` says whose cut it is. 0 is a
+ *  lifecycle report, not a job. Actions say which buttons are legal. */
 export type CutStatus = {
   phase: Phase;
   ended: "Completed" | "Cancelled" | null;
@@ -168,6 +167,7 @@ export type CutStatus = {
   pass: { index: number; total: number } | null;
   sent: { sent: number; total: number } | null;
   error: DeviceError | null;
+  jobId: number;
 };
 
 /** Mirrors CutStatus::disconnected() — what to show before the first status arrives. */
@@ -178,6 +178,7 @@ export const DISCONNECTED_STATUS: CutStatus = {
   pass: null,
   sent: null,
   error: null,
+  jobId: 0,
 };
 
 // `StateChanged` carries no payload: the event's own `status` is what changed.
@@ -199,6 +200,14 @@ export type PassKey = string;
 /** How the planner splits shapes into passes. Mirrors `cutplan::Grouping`. */
 export type Grouping = "Single" | "Color" | "Stroke" | "Fill" | "Preset";
 
+/** Mirrors `cutplan::weed::WeedLines`. */
+export type WeedLines = "None" | "Horizontal" | "Vertical" | "Both";
+
+/** Mirrors `cutplan::weed::WeedOptions`, in millimetres. Sent with the plan, the travel and the
+ *  cut, like the grouping: rows previewed with one border and cut with another would send
+ *  geometry nobody saw. */
+export type WeedOptions = { margin_mm: number; lines: WeedLines; spacing_mm: number; clearance_mm: number };
+
 /** Mirrors `document::PresetAssignment`'s adjacently-tagged JSON. */
 export type PresetAssignmentJson =
   | { state: "inherit" }
@@ -212,7 +221,9 @@ export type PlanCutPassSummary = {
   /** Each shape's first world-space point, parallel to node_ids — where the blade lands.
    *  null is a shape whose outline flattened to nothing. */
   starts: ([number, number] | null)[];
-  /** Length the blade draws in one run of the pass, mm. Absent from an older backend. */
+  /** The pass's weed lines then its border, in world mm. Empty without weed options. */
+  weed: [number, number][][];
+  /** Length the blade draws in one run of the pass, weed included, mm. Absent from upstream's backend. */
   cut_length_mm?: number;
 };
 
@@ -222,7 +233,7 @@ export type PlanCutResponse = {
   doc_revision: string;
   travel: [number, number, number, number][];
   /** The marks the plan is cut against; absent or null when the cut is not registered. */
-  registration?: Registration | null;
+  registration?: import("./fork/ipc").Registration | null;
 };
 
 export type IpcError = { code: string; message: string };
@@ -254,24 +265,38 @@ export async function disconnectDevice(): Promise<void> {
 
 /** Re-opens the aimed cutter's transport, locally or on its Cut Host. What clears a cancel whose
  *  stop nothing confirmed — there is no verb for declaring one confirmed. */
-export async function reconnectDevice(): Promise<void> {
-  return invoke("reconnect_device", {});
+export async function reconnectDevice(target?: CutterTarget): Promise<void> {
+  return invoke("reconnect_device", cutterArgs(target));
 }
 
-export async function getDeviceState(): Promise<CutStatus> {
-  return invoke("get_device_state", {});
+export async function getDeviceState(target?: CutterTarget): Promise<CutStatus> {
+  return invoke("get_device_state", cutterArgs(target));
+}
+
+/** Every remote cutter's last snapshot. The device list is what dials; this only reads the cache. */
+export async function cutterStatuses(): Promise<CutterStatusView[]> {
+  return invoke("cutter_statuses", {});
 }
 
 export async function getConnectedDevice(): Promise<DeviceInfo | null> {
   return invoke("get_connected_device", {});
 }
 
+export async function setCloseGuardReady(ready: boolean): Promise<void> {
+  return invoke("set_close_guard_ready", { ready });
+}
+
 export async function forceQuit(): Promise<void> {
   return invoke("force_quit", {});
 }
 
-export async function planCut(grouping: Grouping): Promise<PlanCutResponse> {
-  return invoke("plan_cut", { grouping });
+/** The operator dismissed the quit prompt. Releases a macOS terminate the OS is waiting on. */
+export async function cancelQuit(): Promise<void> {
+  return invoke("cancel_quit", {});
+}
+
+export async function planCut(grouping: Grouping, weed: WeedOptions | null): Promise<PlanCutResponse> {
+  return invoke("plan_cut", { grouping, weed });
 }
 
 /** A pass as the dialog has it configured: where it sits in the order, and whether it is cut. */
@@ -284,9 +309,10 @@ export type TravelPass = { key: PassKey; enabled: boolean };
 export async function travelForOrder(
   docRevision: string,
   grouping: Grouping,
+  weed: WeedOptions | null,
   passes: TravelPass[],
 ): Promise<[number, number, number, number][]> {
-  return invoke("travel_for_order", { docRevision, grouping, passes });
+  return invoke("travel_for_order", { docRevision, grouping, weed, passes });
 }
 
 /** What a press of Cut did. `duplicate` is the Cut Host saying it had already accepted this
@@ -298,30 +324,30 @@ export async function cut(request: Args): Promise<CutStarted> {
   return invoke("cut", { request });
 }
 
-export async function cancelCut(): Promise<void> {
-  return invoke("cancel_cut", {});
+export async function cancelCut(target?: CutterTarget): Promise<void> {
+  return invoke("cancel_cut", cutterArgs(target));
 }
 
-export async function resumeCut(): Promise<void> {
-  return invoke("resume_cut", {});
+export async function resumeCut(target?: CutterTarget): Promise<void> {
+  return invoke("resume_cut", cutterArgs(target));
 }
 
-export async function confirmPassDone(): Promise<void> {
-  return invoke("confirm_pass_done", {});
+export async function confirmPassDone(target?: CutterTarget): Promise<void> {
+  return invoke("confirm_pass_done", cutterArgs(target));
 }
 
 export async function listHosts(): Promise<PairedHostView[]> {
   return invoke("list_hosts", {});
 }
 
-/** The fingerprint a host presents, for the operator to confirm. Sends no request: it runs
+/** The fingerprint a host presents, for the operator to confirm. Sends no token: it runs
  *  before the operator has confirmed the host's identity. */
 export async function probeHost(address: string): Promise<string> {
   return invoke("probe_host", { address });
 }
 
-export async function testHost(address: string, fingerprint: string): Promise<DeviceInfo[]> {
-  return invoke("test_host", { address, fingerprint });
+export async function testHost(address: string, token: string, fingerprint: string): Promise<DeviceInfo[]> {
+  return invoke("test_host", { address, token, fingerprint });
 }
 
 /** A Cut Host already paired at this address, if there is one. `sameFingerprint: false` means the
@@ -333,8 +359,8 @@ export async function existingPairing(address: string, fingerprint: string): Pro
   return invoke("existing_pairing", { address, fingerprint });
 }
 
-export async function pairHost(name: string, address: string, fingerprint: string): Promise<PairedHostView> {
-  return invoke("pair_host", { name, address, fingerprint });
+export async function pairHost(name: string, address: string, token: string, fingerprint: string): Promise<PairedHostView> {
+  return invoke("pair_host", { name, address, token, fingerprint });
 }
 
 // `force` is the operator accepting that a host which cannot be asked may still be cutting. Only
@@ -355,71 +381,23 @@ export async function machineCaps(machineId: string) {
  *  `traceControls` is: `cutplan::preflight` is what refuses a cut whose settings sit outside
  *  these, so the preset editor asks it for the bounds instead of keeping a second copy to drift. */
 export type SettingRange = { min: number; max: number };
+/** Mirrors `cutplan::weed::WeedRanges`; same reason as the settings ranges. */
+export type WeedRanges = { margin_mm: SettingRange; spacing_mm: SettingRange; clearance_mm: SettingRange };
 export type SettingsRanges = {
   speed: SettingRange;
   force: SettingRange;
   repeatCount: SettingRange;
-  /** A preset's advisory ratchet-blade depth. Absent from an older backend, which then refuses an
-   *  out-of-range depth itself. */
+  weed: WeedRanges;
+  /** `cutplan::weed::WEED_DEFAULTS`: where the weed controls start. */
+  weedDefaults: WeedOptions;
+  /** A preset's advisory ratchet-blade depth. Absent from upstream's backend. */
   bladeDepth?: SettingRange;
 };
 
 /** The shared ranges, or — given a machine — the ranges that machine admits (its own speed
- *  ceiling). */
+ *  ceiling, which the Cameo 1 holds lower). */
 export async function settingsRanges(machineId?: string): Promise<SettingsRanges> {
   return invoke("settings_ranges", machineId === undefined ? {} : { machineId });
-}
-
-/** Mirrors `document::PassSettings`: one pass's saved choices. `null` defers to the preset. */
-export type PassSettings = {
-  output: boolean;
-  preset_id: string | null;
-  speed: number | null;
-  force: number | null;
-  repeat_count: number | null;
-  track_enhancing: boolean | null;
-  pen: boolean | null;
-};
-
-/** Mirrors `document::JobSettings`. Absent from a document saved before it existed. */
-export type JobSettings = {
-  pass_settings: Record<PassKey, PassSettings>;
-  pass_order: PassKey[];
-  mirror: boolean;
-  /** Mirrors `document::Registration`: the Group holding the marks, and whether the cut uses them. */
-  registration?: { marks: number; enabled: boolean } | null;
-};
-
-/** `value: null` forgets the pass's settings. Saved with the project; not an undo step. */
-export async function setPassSettings(key: PassKey, value: PassSettings | null) {
-  return invoke("set_pass_settings", { key, value });
-}
-
-export async function setPassOrder(order: PassKey[]) {
-  return invoke("set_pass_order", { order });
-}
-
-export async function setMirror(on: boolean) {
-  return invoke("set_mirror", { on });
-}
-
-export type TestCutRequest = {
-  device_instance_id: string;
-  x_mm: number;
-  y_mm: number;
-  pass: ConfiguredPassDto;
-  operator?: string | null;
-};
-
-/** Cuts Silhouette's test figure (10 mm square, triangle inside) at a point with one pass's
- *  settings, through the same plan and preflight as a real cut. */
-export async function testCut(request: TestCutRequest): Promise<CutStarted> {
-  return invoke("test_cut", { request });
-}
-
-/** Sizes the artboard to the loaded media, clamped by the backend to the machine's reach. */
-export async function setMedia(wMm: number, hMm: number) {
-  return invoke("set_media", { wMm, hMm });
 }
 
 export async function savePreset(p: Args) {
@@ -430,142 +408,6 @@ export async function savePreset(p: Args) {
  *  Cameo and on a Puma, and deleting by id alone removed both (#153). */
 export async function deletePreset(machineId: string, id: string) {
   return invoke("delete_preset", { machineId, id });
-}
-
-// --- print & cut (registration marks) ---
-
-/** Mirrors `document::Paper`. */
-export type Paper = "letter" | "a4";
-
-/** Mirrors `document::RegistrationArea`: where the marks are, in mm from the sheet's top-left
- *  corner — the top-left square's corner, and the distances to the other two marks' corners. */
-export type RegistrationArea = {
-  origin_x_mm: number;
-  origin_y_mm: number;
-  width_mm: number;
-  length_mm: number;
-};
-
-/** Mirrors `driver_core::Registration` — the same four facts as they travel with a cut. */
-export type Registration = {
-  originXMm: number;
-  originYMm: number;
-  widthMm: number;
-  lengthMm: number;
-};
-
-/** Mirrors `desktop::state::RegistrationStatus`. `marks` is null when the document has none
- *  (including after their add was undone); `problem` says why marks that are there cannot be read. */
-export type RegistrationStatus = {
-  marks: number | null;
-  enabled: boolean;
-  area: RegistrationArea | null;
-  problem: string | null;
-};
-
-/** The template's default layout on a sheet of `paper`. */
-export async function registrationAreaForPaper(paper: Paper): Promise<RegistrationArea> {
-  return invoke("registration_area_for_paper", { paper });
-}
-
-/** Lays out the marks (replacing any already there) as one undo step, and turns registration on. */
-export async function addRegistrationMarks(area: RegistrationArea) {
-  return invoke("add_registration_marks", { area });
-}
-
-/** Refused when turning it on with no marks to register against. */
-export async function setRegistrationEnabled(on: boolean): Promise<void> {
-  return invoke("set_registration_enabled", { on });
-}
-
-export async function registrationStatus(): Promise<RegistrationStatus> {
-  return invoke("registration_status", {});
-}
-
-/** Writes the printable sheet — marks and artwork at true size on `paper` — to `path`. */
-export async function exportPrintSvg(path: string, paper: Paper): Promise<void> {
-  await invoke("export_print_svg", { path, paper });
-  if (isWeb()) download(path);
-}
-
-// In a browser a "path" is the name the server keeps the file under, and the download is the save.
-export async function pickPrintPath(): Promise<string | null> {
-  if (isWeb()) return "cuthulhu-print.svg";
-  return dialogSave({ defaultPath: "cuthulhu-print.svg", filters: [{ name: "SVG for printing", extensions: ["svg"] }] });
-}
-
-// --- usage log (mirrors desktop::usage) ---
-
-export type UsageOutcome = "completed" | "cancelled" | "failed" | "unknown";
-
-/** One pass of a logged job, with the settings it was actually cut with (resolved, not typed). */
-export type UsagePass = {
-  key: PassKey;
-  preset_id: string | null;
-  preset_name: string | null;
-  speed: number | null;
-  force: number | null;
-  repeat_count: number;
-  /** This pass's share of the job's length. */
-  cut_length_mm: number;
-};
-
-/** One line of `<config_dir>/cuthulhu/usage.jsonl`. Times are RFC 3339 in UTC. */
-export type UsageEntry = {
-  started_at: string;
-  ended_at: string;
-  duration_s: number;
-  operator: string | null;
-  machine_id: string;
-  device_instance_id: string;
-  /** The Cut Host's id when the job ran on one. */
-  host: string | null;
-  /** The project's file name when it had been saved or opened. */
-  document: string | null;
-  passes: UsagePass[];
-  /** Blade travel while cutting, counting every repeat. */
-  cut_length_mm: number;
-  outcome: UsageOutcome;
-  error: string | null;
-};
-
-/** The newest `limit` jobs, newest first. */
-export async function usageLog(limit: number): Promise<UsageEntry[]> {
-  return invoke("usage_log", { limit });
-}
-
-/** Writes the whole log as CSV at `path`; answers how many jobs it holds. */
-export async function exportUsageCsv(path: string): Promise<number> {
-  const n = await invoke<number>("export_usage_csv", { path });
-  if (isWeb()) download(path);
-  return n;
-}
-
-export async function pickCsvSavePath(): Promise<string | null> {
-  if (isWeb()) return "cuthulhu-usage.csv";
-  return dialogSave({ defaultPath: "cuthulhu-usage.csv", filters: [{ name: "CSV", extensions: ["csv"] }] });
-}
-
-// --- where presets live (mirrors desktop::settings::PresetsLocation) ---
-
-export type PresetsLocation = { path: string; custom: boolean; defaultPath: string };
-
-export async function getPresetsLocation(): Promise<PresetsLocation> {
-  return invoke("get_presets_location", {});
-}
-
-/** A file, or a folder meaning `presets.json` inside it; `null` goes back to this computer's own
- *  file. Refused with `presets_unreachable` when the folder is not there (an unmounted share). */
-export async function setPresetsLocation(path: string | null): Promise<PresetsLocation> {
-  return invoke("set_presets_location", { path });
-}
-
-/** A folder rather than a file, so a share that holds no presets yet can still be chosen. */
-export async function pickPresetsFolder(): Promise<string | null> {
-  // The server keeps its own presets; there is no folder of the browser's to point it at.
-  if (isWeb()) return null;
-  const r = await dialogOpen({ directory: true, multiple: false, title: "Folder for the shared presets.json" });
-  return typeof r === "string" ? r : null;
 }
 
 const CUT_FILTER = [{ name: "cuthulhu project", extensions: ["cut"] }];
@@ -580,6 +422,31 @@ export async function pickSavePath(suggested?: string): Promise<string | null> {
     return name.toLowerCase().endsWith(".cut") ? name : `${name}.cut`;
   }
   return dialogSave({ defaultPath: suggested ?? "cuthulhu-project.cut", filters: CUT_FILTER });
+}
+
+/**
+ * The quit prompt's question. Through the plugin rather than `window.confirm`, which the plugin
+ * replaces with an async function whose Promise is truthy whatever the operator presses.
+ */
+export async function askToQuit(message: string): Promise<boolean> {
+  return dialogConfirm(message, {
+    title: "Quit Cuthulhu?",
+    kind: "warning",
+    okLabel: "Quit anyway",
+    cancelLabel: "Cancel",
+  });
+}
+
+/** The machine-switch prompt's question, through the plugin for the same reason. */
+export async function confirmSwitch(message: string): Promise<boolean> {
+  // A browser served from the Pi has no dialog plugin; its own confirm blocks and answers truly.
+  if (isWeb()) return window.confirm(message);
+  return dialogConfirm(message, {
+    title: "Switch design machine?",
+    kind: "warning",
+    okLabel: "Switch machine",
+    cancelLabel: "Cancel",
+  });
 }
 
 export async function pickOpenPath(): Promise<string | null> {
@@ -635,4 +502,17 @@ export async function loadImagePreview(args: { path: string }): Promise<string> 
 export async function pickImagePath(): Promise<string | null> {
   if (isWeb()) return uploadPicked("image/png,image/jpeg,image/gif,image/bmp");
   return invoke("pick_image", {});
+}
+
+export type Appearance = "light" | "dark" | "system";
+/** `units` is null until a choice has been saved. The UI resolves the region once and writes it. */
+export type Preferences = { appearance: Appearance; units: LengthUnit | null };
+
+export async function getPreferences(): Promise<Preferences> {
+  return invoke("get_preferences", {});
+}
+
+/** Either field may be omitted. A save merges onto the file, so naming one does not drop the other. */
+export async function setPreferences(appearance?: Appearance, units?: LengthUnit): Promise<Preferences> {
+  return invoke("set_preferences", { appearance, units });
 }

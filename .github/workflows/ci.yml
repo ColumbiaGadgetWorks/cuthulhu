@@ -43,7 +43,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install test deps
-        run: pip install pytest
+        run: pip install -r tools/requirements-test.txt
       - name: Run spike tool tests
         run: cd tools && python -m pytest -q
 

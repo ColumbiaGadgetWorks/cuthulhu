@@ -113,7 +113,7 @@ pub fn build(segments: &[Segment], m: &Mapping, machine_id: &str, profile: &Mach
                 PlannedShape { node_id: NodeId(node), polylines: vec![poly] }
             })
             .collect();
-        doc_passes.push(DocumentPass { key: key.clone(), shapes });
+        doc_passes.push(DocumentPass { key: key.clone(), shapes, weed: Vec::new() });
         selections.push(PassSelection {
             key,
             settings: Settings { speed: Some(speed), force: Some(force), repeat_count: 1, track_enhancing: false, tool: m.tool },

@@ -1,29 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::path::PathBuf;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use document::{CutLineType, Delta, MachineProfile, NodeId, PresetAssignment, ShapeKind};
 use driver_core::{CutStatus, DeviceInfo, HostId, MachineCaps};
 use geometry::{Affine, BoolOp};
-use crate::device::{plan_cut_response, CutRequest, CutStarted, DeviceManagerHandle, ExistingPairing, IpcError, PairedHostView, PlanCutResponse, TravelPassDto};
+use crate::device::{plan_cut_response, CutRequest, CutStarted, CutterStatusView, DeviceManagerHandle, ExistingPairing, IpcError, PairedHostView, PlanCutResponse, TravelPassDto};
 use crate::state::AppState;
 use cutplan::presets::MaterialPreset;
 use cutplan::Grouping;
+use cutplan::weed::WeedOptions;
 
 pub type AppStateHandle = Mutex<AppState>;
 
 #[tauri::command]
 pub fn new_doc(state: tauri::State<AppStateHandle>) -> Result<String, String> {
-    Ok(state.lock().unwrap().new_doc())
+    Ok(state.lock().new_doc())
 }
 
 #[tauri::command]
 pub fn snapshot(state: tauri::State<AppStateHandle>) -> Result<String, String> {
-    Ok(state.lock().unwrap().snapshot())
+    Ok(state.lock().snapshot())
 }
 
 #[tauri::command]
 pub fn commit_transform(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>, m: Affine) -> Result<Delta, String> {
-    state.lock().unwrap().commit_transform(ids, m).map_err(|e| e.to_string())
+    state.lock().commit_transform(ids, m).map_err(|e| e.to_string())
 }
 
 /// One entry of `commit_transforms`: the ids a matrix moves, and the world-space matrix.
@@ -36,139 +37,149 @@ pub struct TransformMove {
 #[tauri::command]
 pub fn commit_transforms(state: tauri::State<AppStateHandle>, moves: Vec<TransformMove>) -> Result<Delta, String> {
     let moves = moves.into_iter().map(|t| (t.ids, t.m)).collect();
-    state.lock().unwrap().commit_transforms(moves).map_err(|e| e.to_string())
+    state.lock().commit_transforms(moves).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn add_primitive(state: tauri::State<AppStateHandle>, parent: NodeId, kind: ShapeKind, at: Option<[f64; 2]>) -> Result<Delta, String> {
-    state.lock().unwrap().add_primitive(parent, kind, at).map_err(|e| e.to_string())
+    state.lock().add_primitive(parent, kind, at).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn boolean_op(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>, op: BoolOp) -> Result<Delta, String> {
-    state.lock().unwrap().boolean_op(ids, op).map_err(|e| e.to_string())
+    state.lock().boolean_op(ids, op).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn add_text(state: tauri::State<AppStateHandle>, parent: NodeId, family: String, size_mm: f64, text: String) -> Result<Delta, String> {
-    state.lock().unwrap().add_text(parent, family, size_mm, text).map_err(|e| e.to_string())
+    state.lock().add_text(parent, family, size_mm, text).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn offset_shapes(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>, distance_mm: f64, union: bool, join: geometry::Join)
     -> Result<Delta, String> {
-    state.lock().unwrap().offset_shapes(ids, distance_mm, union, join).map_err(|e| e.to_string())
-}
-
-/// `line_spacing_mm` absent (null) is a box with no weed lines.
-#[tauri::command]
-pub fn weed_box(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>, margin_mm: f64, line_spacing_mm: Option<f64>)
-    -> Result<Delta, String> {
-    state.lock().unwrap().weed_box(ids, margin_mm, line_spacing_mm).map_err(|e| e.to_string())
+    state.lock().offset_shapes(ids, distance_mm, union, join).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn array_copies(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>, cols: u32, rows: u32, gap_x_mm: f64, gap_y_mm: f64)
     -> Result<Delta, String> {
-    state.lock().unwrap().array_copies(ids, cols, rows, gap_x_mm, gap_y_mm).map_err(|e| e.to_string())
+    state.lock().array_copies(ids, cols, rows, gap_x_mm, gap_y_mm).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn update_text(state: tauri::State<AppStateHandle>, id: NodeId, family: String, size_mm: f64, text: String)
     -> Result<Delta, String> {
-    state.lock().unwrap().update_text(id, family, size_mm, text).map_err(|e| e.to_string())
+    state.lock().update_text(id, family, size_mm, text).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn convert_to_path(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>) -> Result<Delta, String> {
-    state.lock().unwrap().convert_to_path(ids).map_err(|e| e.to_string())
+    state.lock().convert_to_path(ids).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn weld(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>) -> Result<Delta, String> {
-    state.lock().unwrap().weld(ids).map_err(|e| e.to_string())
+    state.lock().weld(ids).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn delete(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>) -> Result<Delta, String> {
-    state.lock().unwrap().delete(ids).map_err(|e| e.to_string())
+    state.lock().delete(ids).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn reorder(state: tauri::State<AppStateHandle>, id: NodeId, new_index: usize) -> Result<Delta, String> {
-    state.lock().unwrap().reorder(id, new_index).map_err(|e| e.to_string())
+    state.lock().reorder(id, new_index).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn set_cut_line_type(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>, value: CutLineType)
     -> Result<Delta, String> {
-    state.lock().unwrap().set_cut_line_type(ids, value).map_err(|e| e.to_string())
+    state.lock().set_cut_line_type(ids, value).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn set_stroke_color(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>, rgba: u32)
     -> Result<Delta, String> {
-    state.lock().unwrap().set_stroke_color(ids, rgba).map_err(|e| e.to_string())
+    state.lock().set_stroke_color(ids, rgba).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn set_pass_settings(state: tauri::State<AppStateHandle>, key: String, value: Option<document::PassSettings>)
     -> Result<(), String> {
-    state.lock().unwrap().set_pass_settings(key, value);
+    state.lock().set_pass_settings(key, value);
     Ok(())
 }
 
 #[tauri::command]
 pub fn set_pass_order(state: tauri::State<AppStateHandle>, order: Vec<String>) -> Result<(), String> {
-    state.lock().unwrap().set_pass_order(order);
+    state.lock().set_pass_order(order);
     Ok(())
 }
 
 #[tauri::command]
 pub fn set_mirror(state: tauri::State<AppStateHandle>, on: bool) -> Result<(), String> {
-    state.lock().unwrap().set_mirror(on);
+    state.lock().set_mirror(on);
     Ok(())
 }
 
 #[tauri::command]
 pub fn set_media(state: tauri::State<AppStateHandle>, w_mm: f64, h_mm: f64) -> Result<(), String> {
-    state.lock().unwrap().set_media(w_mm, h_mm).map(|_| ()).map_err(|e| e.to_string())
+    state.lock().set_media(w_mm, h_mm).map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn set_material_preset(state: tauri::State<AppStateHandle>, ids: Vec<NodeId>, value: PresetAssignment)
     -> Result<Delta, String> {
-    state.lock().unwrap().set_material_preset(ids, value).map_err(|e| e.to_string())
+    state.lock().set_material_preset(ids, value).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+pub struct HistoryDto {
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+/// Separate from the document snapshot: that JSON is the project shape, and these two flags
+/// are the editor's stacks (#308).
+#[tauri::command]
+pub fn history(state: tauri::State<AppStateHandle>) -> Result<HistoryDto, String> {
+    let state = state.lock();
+    Ok(HistoryDto {
+        can_undo: state.can_undo(),
+        can_redo: state.can_redo(),
+    })
 }
 
 #[tauri::command]
 pub fn undo(state: tauri::State<AppStateHandle>) -> Result<Option<Delta>, String> {
-    Ok(state.lock().unwrap().undo())
+    Ok(state.lock().undo())
 }
 
 #[tauri::command]
 pub fn redo(state: tauri::State<AppStateHandle>) -> Result<Option<Delta>, String> {
-    Ok(state.lock().unwrap().redo())
+    Ok(state.lock().redo())
 }
 
 #[tauri::command]
 pub fn import_svg(state: tauri::State<AppStateHandle>, bytes: Vec<u8>, parent: NodeId) -> Result<(Delta, Vec<String>), String> {
-    state.lock().unwrap().import_svg(bytes, parent).map_err(|e| e.to_string())
+    state.lock().import_svg(bytes, parent).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn save_project(state: tauri::State<AppStateHandle>, path: PathBuf) -> Result<(), String> {
-    state.lock().unwrap().save_project(&path).map_err(|e| e.to_string())
+    state.lock().save_project(&path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn load_project(state: tauri::State<AppStateHandle>, path: PathBuf) -> Result<String, String> {
-    state.lock().unwrap().load_project(&path).map_err(|e| e.to_string())
+    state.lock().load_project(&path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn set_machine(state: tauri::State<AppStateHandle>, machine_id: String) -> Result<(), String> {
-    state.lock().unwrap().set_machine(&machine_id).map_err(|e| e.to_string())
+    state.lock().set_machine(&machine_id).map_err(|e| e.to_string())
 }
 
 /// The marks' default layout on a sheet of `paper`, so a panel can offer it without restating the
@@ -180,27 +191,27 @@ pub fn registration_area_for_paper(paper: document::Paper) -> Result<document::R
 
 #[tauri::command]
 pub fn add_registration_marks(state: tauri::State<AppStateHandle>, area: document::RegistrationArea) -> Result<Delta, String> {
-    state.lock().unwrap().add_registration_marks(area).map_err(|e| e.to_string())
+    state.lock().add_registration_marks(area).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn set_registration_enabled(state: tauri::State<AppStateHandle>, on: bool) -> Result<(), String> {
-    state.lock().unwrap().set_registration_enabled(on).map_err(|e| e.to_string())
+    state.lock().set_registration_enabled(on).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn registration_status(state: tauri::State<AppStateHandle>) -> Result<crate::state::RegistrationStatus, String> {
-    Ok(state.lock().unwrap().registration_status())
+    Ok(state.lock().registration_status())
 }
 
 #[tauri::command]
 pub fn export_print_svg(state: tauri::State<AppStateHandle>, path: PathBuf, paper: document::Paper) -> Result<(), String> {
-    state.lock().unwrap().export_print_svg(&path, paper).map_err(|e| e.to_string())
+    state.lock().export_print_svg(&path, paper).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn list_machines(state: tauri::State<AppStateHandle>) -> Result<Vec<MachineProfile>, String> {
-    Ok(state.lock().unwrap().list_machines())
+    Ok(state.lock().list_machines())
 }
 
 // --- device / cut / preset commands: operate over DeviceManagerHandle, never AppStateHandle's mutex ---
@@ -225,8 +236,12 @@ pub fn disconnect_device(dev: tauri::State<DeviceManagerHandle>) -> Result<(), I
 
 // async for the same reasons as connect_device, plus a remote arm that talks to the Pi.
 #[tauri::command(async)]
-pub fn reconnect_device(dev: tauri::State<DeviceManagerHandle>) -> Result<(), IpcError> {
-    dev.reconnect()
+pub fn reconnect_device(
+    dev: tauri::State<DeviceManagerHandle>,
+    host: Option<HostId>,
+    instance_id: Option<String>,
+) -> Result<(), IpcError> {
+    dev.reconnect_addressed(host, instance_id)
 }
 
 // async: non-blocking for a local device — the status is published rather than asked of the
@@ -235,20 +250,30 @@ pub fn reconnect_device(dev: tauri::State<DeviceManagerHandle>) -> Result<(), Ip
 // the DNS/mDNS resolve bounded inside the first leg's deadline, and it is called after every
 // connect/cancel/resume/confirm, so it must not run on the main thread.
 #[tauri::command(async)]
-pub fn get_device_state(dev: tauri::State<DeviceManagerHandle>) -> Result<CutStatus, IpcError> {
-    Ok(dev.status())
+pub fn get_device_state(
+    dev: tauri::State<DeviceManagerHandle>,
+    host: Option<HostId>,
+    instance_id: Option<String>,
+) -> Result<CutStatus, IpcError> {
+    dev.status_of(host, instance_id)
+}
+
+/// Every remote cutter's last snapshot, without dialling. The device list is what refreshes it.
+#[tauri::command]
+pub fn cutter_statuses(dev: tauri::State<DeviceManagerHandle>) -> Result<Vec<CutterStatusView>, IpcError> {
+    Ok(dev.cutter_statuses())
 }
 
 // Non-blocking cache read, same shape as get_device_state — lets the UI recover which
 // device is connected after reopening the cut dialog, without a redundant reconnect.
 #[tauri::command]
 pub fn get_connected_device(dev: tauri::State<DeviceManagerHandle>) -> Result<Option<DeviceInfo>, IpcError> {
-    Ok(dev.connected.lock().unwrap().clone())
+    Ok(dev.connected.lock().clone())
 }
 
 #[tauri::command]
-pub fn plan_cut(state: tauri::State<AppStateHandle>, grouping: Grouping) -> Result<PlanCutResponse, IpcError> {
-    plan_cut_response(&state.lock().unwrap().editor.doc, grouping)
+pub fn plan_cut(state: tauri::State<AppStateHandle>, grouping: Grouping, weed: Option<WeedOptions>) -> Result<PlanCutResponse, IpcError> {
+    plan_cut_response(&state.lock().editor.doc, grouping, weed.as_ref())
 }
 
 #[tauri::command]
@@ -256,10 +281,11 @@ pub fn travel_for_order(
     state: tauri::State<AppStateHandle>,
     doc_revision: String,
     grouping: Grouping,
+    weed: Option<WeedOptions>,
     passes: Vec<TravelPassDto>,
 ) -> Result<Vec<[f64; 4]>, IpcError> {
     // Fully qualified because the command and the function it forwards to share a name.
-    crate::device::travel_for_order(&state.lock().unwrap().editor.doc, &doc_revision, grouping, &passes)
+    crate::device::travel_for_order(&state.lock().editor.doc, &doc_revision, grouping, weed.as_ref(), &passes)
 }
 
 // async: prepare_cut briefly locks the document (plan + preflight), then the
@@ -269,7 +295,7 @@ pub fn travel_for_order(
 #[tauri::command(async)]
 pub fn cut(state: tauri::State<AppStateHandle>, dev: tauri::State<DeviceManagerHandle>, request: CutRequest) -> Result<CutStarted, IpcError> {
     let (planned_for, passes, usage) = {
-        let app = state.lock().unwrap();
+        let app = state.lock();
         dev.prepare_logged_cut(&app, request)?
     };
     dev.execute_logged_cut(planned_for, passes, Some(usage))
@@ -292,12 +318,13 @@ pub struct TestCutRequest {
 pub fn test_cut(state: tauri::State<AppStateHandle>, dev: tauri::State<DeviceManagerHandle>, request: TestCutRequest)
     -> Result<CutStarted, IpcError> {
     let (planned_for, passes, usage) = {
-        let app = state.lock().unwrap();
+        let app = state.lock();
         let scratch = app.test_cut_scratch(request.x_mm, request.y_mm);
         let cut = CutRequest {
             device_instance_id: request.device_instance_id,
             doc_revision: cutplan::doc_revision(&scratch.editor.doc).to_string(),
             grouping: Grouping::Single,
+            weed: None,
             passes: vec![crate::device::ConfiguredPassDto {
                 key: cutplan::PassKey::All, enabled: true, ..request.pass
             }],
@@ -309,19 +336,31 @@ pub fn test_cut(state: tauri::State<AppStateHandle>, dev: tauri::State<DeviceMan
 }
 
 #[tauri::command(async)]
-pub fn cancel_cut(dev: tauri::State<DeviceManagerHandle>) -> Result<(), IpcError> {
-    dev.cancel()
+pub fn cancel_cut(
+    dev: tauri::State<DeviceManagerHandle>,
+    host: Option<HostId>,
+    instance_id: Option<String>,
+) -> Result<(), IpcError> {
+    dev.cancel_addressed(host, instance_id)
 }
 
 // async: blocks like `cut` while the worker drives the next pass.
 #[tauri::command(async)]
-pub fn resume_cut(dev: tauri::State<DeviceManagerHandle>) -> Result<(), IpcError> {
-    dev.resume()
+pub fn resume_cut(
+    dev: tauri::State<DeviceManagerHandle>,
+    host: Option<HostId>,
+    instance_id: Option<String>,
+) -> Result<(), IpcError> {
+    dev.resume_addressed(host, instance_id)
 }
 
 #[tauri::command(async)]
-pub fn confirm_pass_done(dev: tauri::State<DeviceManagerHandle>) -> Result<(), IpcError> {
-    dev.confirm_pass_done()
+pub fn confirm_pass_done(
+    dev: tauri::State<DeviceManagerHandle>,
+    host: Option<HostId>,
+    instance_id: Option<String>,
+) -> Result<(), IpcError> {
+    dev.confirm_addressed(host, instance_id)
 }
 
 #[tauri::command]
@@ -334,19 +373,40 @@ pub fn machine_caps(dev: tauri::State<DeviceManagerHandle>, machine_id: String) 
     dev.caps_for(&machine_id)
 }
 
-/// The preset editor is told the bounds rather than restating them: a second copy in TypeScript
-/// offers the operator a speed `cutplan` then refuses (the arrangement `trace_controls` uses).
+/// Both sets of bounds in one answer, flattened so the settings keep the shape the preset editor
+/// already reads, with the weed bounds and starting values beside them. Keys in camelCase like
+/// `SettingsRanges`'s own; the weed values inside keep `WeedOptions`'s snake_case, the shape the
+/// dialog sends back in its requests.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ranges {
+    #[serde(flatten)]
+    settings: cutplan::preflight::SettingsRanges,
+    weed: cutplan::weed::WeedRanges,
+    weed_defaults: cutplan::weed::WeedOptions,
+}
+
+impl Ranges {
+    fn with(settings: cutplan::preflight::SettingsRanges) -> Self {
+        Ranges { settings, weed: cutplan::weed::WEED_RANGES, weed_defaults: cutplan::weed::WEED_DEFAULTS }
+    }
+}
+
+/// The preset editor and the cut dialog are told the bounds rather than restating them: a second
+/// copy in TypeScript offers the operator a value `cutplan` then refuses (the arrangement
+/// `trace_controls` uses).
 #[tauri::command]
 pub fn settings_ranges(
     dev: tauri::State<DeviceManagerHandle>,
     machine_id: Option<String>,
-) -> Result<cutplan::preflight::SettingsRanges, IpcError> {
+) -> Result<Ranges, IpcError> {
     // Narrowed to the machine when the caller names one, so the editor never offers a Cameo 1 a
     // speed its preflight will refuse; the shared ranges otherwise.
-    match machine_id {
-        Some(id) => Ok(cutplan::preflight::settings_ranges_for(&dev.caps_for(&id)?)),
-        None => Ok(cutplan::preflight::SETTINGS_RANGES),
-    }
+    let settings = match machine_id {
+        Some(id) => cutplan::preflight::settings_ranges_for(&dev.caps_for(&id)?),
+        None => cutplan::preflight::SETTINGS_RANGES,
+    };
+    Ok(Ranges::with(settings))
 }
 
 #[tauri::command]
@@ -431,8 +491,8 @@ pub fn existing_pairing(
 /// resolve bounded inside it, 30s body timeout) — on the main thread a mistyped address would
 /// freeze the window for the length of that wait.
 #[tauri::command(async)]
-pub fn test_host(address: String, fingerprint: String) -> Result<Vec<DeviceInfo>, IpcError> {
-    cut_host::client::HostClient::pair_check(&address, &fingerprint)
+pub fn test_host(address: String, token: String, fingerprint: String) -> Result<Vec<DeviceInfo>, IpcError> {
+    cut_host::client::HostClient::pair_check(&address, &token, &fingerprint)
         .map_err(|e| crate::device::host_error(&e))
 }
 
@@ -442,11 +502,12 @@ pub fn pair_host(
     dev: tauri::State<DeviceManagerHandle>,
     name: String,
     address: String,
+    token: String,
     fingerprint: String,
 ) -> Result<PairedHostView, IpcError> {
     let path = hosts_path()?;
-    let id = dev.pair(name.clone(), address.clone(), fingerprint, &path)?;
-    Ok(PairedHostView { id, name, address, unreachable: None })
+    let id = dev.pair(name.clone(), address.clone(), token, fingerprint, &path)?;
+    Ok(PairedHostView { id, name, address, unreachable: None, protocol_side: None, last_seen: None })
 }
 
 // async: the idle check dials the host the same way `test_host` does (see there for why).
@@ -486,7 +547,7 @@ fn canonical(path: &PathBuf) -> Result<PathBuf, String> {
 /// path removes that step entirely.
 fn authorized_path(auth: &AuthorizedImages, path: &PathBuf) -> Result<PathBuf, String> {
     let real = canonical(path)?;
-    if auth.0.lock().unwrap().contains(&real) {
+    if auth.0.lock().contains(&real) {
         Ok(real)
     } else {
         Err("that image was not selected in this session".into())
@@ -511,7 +572,7 @@ pub fn pick_image(
         .into_path()
         .map_err(|e| format!("could not resolve the selected file: {e}"))?;
     let real = canonical(&path)?;
-    auth.0.lock().unwrap().insert(real.clone());
+    auth.0.lock().insert(real.clone());
     Ok(Some(real))
 }
 
@@ -547,6 +608,28 @@ fn trace_error(e: trace::TraceError) -> IpcError {
     IpcError::new(e.code(), e.to_string())
 }
 
+/// Appearance and length units. Weed defaults still belong in this file later; a save merges
+/// onto what is already there, so naming one field does not drop the other (#243).
+/// `units` is null when the file has never recorded one. The UI resolves the region once
+/// and saves it; this command does not, so a read still does not create the file.
+#[tauri::command]
+pub fn get_preferences() -> Result<crate::preferences::Preferences, IpcError> {
+    crate::preferences::load(&preferences_path()?).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn set_preferences(
+    appearance: Option<crate::preferences::Appearance>,
+    units: Option<crate::preferences::Units>,
+) -> Result<crate::preferences::Preferences, IpcError> {
+    crate::preferences::update(&preferences_path()?, appearance, units).map_err(Into::into)
+}
+
+fn preferences_path() -> Result<PathBuf, IpcError> {
+    crate::preferences::default_preferences_path()
+        .ok_or_else(|| IpcError::new("no_config_dir", "this system has no configuration directory"))
+}
+
 /// Returns the source thumbnail as a re-encoded PNG data URL — never the file's original bytes,
 /// so a path that is not a decodable image yields an error rather than its contents.
 #[tauri::command(async)]
@@ -573,5 +656,24 @@ mod tests {
             serde_json::from_str(r#"[{"ids":[1,2],"m":[1,0,0,1,5,0]}]"#).unwrap();
         assert_eq!(moves[0].ids, vec![NodeId(1), NodeId(2)]);
         assert_eq!(moves[0].m, Affine([1.0, 0.0, 0.0, 1.0, 5.0, 0.0]));
+    }
+
+    /// The shape `ipc.ts`'s `SettingsRanges` reads. The e2e fake hardcodes its own copy, so a
+    /// rename here would leave the real dialog reading undefined while every e2e test passed.
+    #[test]
+    fn settings_ranges_answer_in_the_shape_the_dialog_reads() {
+        let json = serde_json::to_value(Ranges::with(cutplan::preflight::SETTINGS_RANGES)).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["bladeDepth", "force", "repeatCount", "speed", "weed", "weedDefaults"]);
+        // All of it, since the e2e fake hardcodes the same numbers and would drift silently.
+        assert_eq!(json["weed"], serde_json::json!({
+            "margin_mm": { "min": 0.5, "max": 50.0 },
+            "spacing_mm": { "min": 5.0, "max": 500.0 },
+            "clearance_mm": { "min": 0.2, "max": 20.0 },
+        }));
+        assert_eq!(json["weedDefaults"], serde_json::json!({
+            "margin_mm": 3.0, "lines": "None", "spacing_mm": 25.0, "clearance_mm": 1.5,
+        }));
     }
 }

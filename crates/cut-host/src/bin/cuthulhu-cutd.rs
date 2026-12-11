@@ -15,9 +15,11 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut config_path = PathBuf::from("/etc/cuthulhu/cutd.toml");
     let mut allow_public_bind = false;
+    let mut migrate = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "migrate-tokens" => migrate = true,
             "--config" => match args.next() {
                 Some(p) => config_path = PathBuf::from(p),
                 None => fail("--config needs a path"),
@@ -25,6 +27,10 @@ fn main() {
             "--allow-public-bind" => allow_public_bind = true,
             other => fail(&format!("unknown argument `{other}`")),
         }
+    }
+
+    if migrate {
+        migrate_tokens(&config_path);
     }
 
     let config = match Config::load(&config_path) {
@@ -39,6 +45,9 @@ fn main() {
     if host.devices().is_empty() {
         eprintln!("cut host: no cutter is attached; clients will see an empty list");
     }
+    for name in config.tokens.keys() {
+        eprintln!("cut host: client `{name}` may connect");
+    }
 
     // Before serving, so the first Job a client dispatches is already covered.
     shutdown::guard(host.clone());
@@ -46,6 +55,23 @@ fn main() {
     if let Err(e) = serve(host, config, allow_public_bind) {
         fail(&e.to_string());
     }
+}
+
+/// The fork's step for a `cutd.toml` from before sign-in came back (FORK.md, Migrations).
+fn migrate_tokens(config_path: &std::path::Path) -> ! {
+    match cut_host::migrate::migrate_tokens(config_path) {
+        Ok(cut_host::migrate::Migrated::AlreadySignedIn) => {
+            println!("{} already has a client token; nothing changed.", config_path.display());
+        }
+        Ok(cut_host::migrate::Migrated::Added { client, token, backup }) => {
+            println!("Added client `{client}` to {} (the original is at {}).", config_path.display(), backup.display());
+            println!("Pair each desktop again with this token:");
+            println!("{token}");
+            println!("Then restart the daemon: sudo systemctl restart cuthulhu-cutd");
+        }
+        Err(e) => fail(&e.to_string()),
+    }
+    std::process::exit(0);
 }
 
 fn fail(message: &str) -> ! {

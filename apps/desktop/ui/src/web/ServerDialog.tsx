@@ -77,7 +77,7 @@ export function ServerDialog({ onClose }: { onClose: () => void }) {
         ) : null}
 
         {status ? (
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>Updates from github.com/{status.repo}</span>
+          <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>Updates from github.com/{status.repo}</span>
         ) : null}
 
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -102,7 +102,7 @@ export function ServerDialog({ onClose }: { onClose: () => void }) {
         </div>
 
         {check && !check.updateAvailable ? (
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>
+          <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
             {check.latest ? `Up to date (newest is ${check.latest.replace(/^web-v/, "")}).` : `No web release for ${status?.arch} in ${status?.repo}.`}
           </span>
         ) : null}

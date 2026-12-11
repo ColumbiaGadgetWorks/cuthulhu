@@ -90,11 +90,13 @@ it has to be able to traverse the directory and read the file to load its own co
 # don't already know it. See "Binding to every interface" below if you
 # actually want this reachable from outside your LAN.
 bind = "192.168.1.50:7878"
-```
 
-There is no sign-in: any computer that can reach this address can pair with the host and cut on
-it. Keep the Pi on a network you trust, and do not forward the port to the internet. A `[tokens]`
-section left over from an older setup is ignored.
+# One token per client, named so you can tell them apart. Generate each with:
+#   head -c 32 /dev/urandom | base64
+# Revoking a client is deleting its line and restarting; the others keep working.
+[tokens]
+workshop-laptop = "REPLACE-ME"
+```
 
 ```sh
 sudo chown cuthulhu:cuthulhu /etc/cuthulhu/cutd.toml
@@ -102,8 +104,7 @@ sudo chmod 0600 /etc/cuthulhu/cutd.toml
 ```
 
 The certificate is generated into `/var/lib/cuthulhu/` on first run. Its fingerprint is printed at
-startup — that is what you confirm when pairing a desktop. Pairing asks only for the address: the
-desktop shows the fingerprint it found, you check it matches, and it is remembered.
+startup — that is what you confirm when pairing a desktop.
 
 ## Serial cutters
 
@@ -232,5 +233,75 @@ daemon refuses that bind unless `--allow-public-bind` is added to the unit's `Ex
 the thing on the other end of an open port here can be told to move a blade, and that should be a
 decision you made on purpose rather than a default you inherited. If you genuinely need it — the Pi
 has multiple LAN interfaces and you want the daemon reachable on all of them, say — set
-`bind = "0.0.0.0:7878"` in `cutd.toml` and add the flag. Anything that can reach that port can
-then cut.
+`bind = "0.0.0.0:7878"` in `cutd.toml` and add the flag. Anything that can reach that port is then
+trusted with the same authority as a paired desktop, limited only by the token.
+
+## Update
+
+When the desktop says this Cut Host is running an older version, replace
+`/usr/local/bin/cuthulhu-cutd` with a build from the same revision as the desktop, then restart:
+
+```sh
+sudo install -m 0755 cuthulhu-cutd /usr/local/bin/cuthulhu-cutd
+sudo systemctl restart cuthulhu-cutd
+```
+
+`systemctl restart` waits for a Job already in progress. That Job keeps cutting. A new connection
+is refused until the daemon speaks the desktop's protocol version. Build the binary with the steps
+under [Build](#build).
+
+When the desktop says this version of Cuthulhu is older, install a newer desktop from the
+[releases](https://github.com/vcolombo/cuthulhu/releases) page and leave the daemon as it is.
+
+## Protocol version
+
+The desktop and `cuthulhu-cutd` agree one protocol version when they connect, before the token is
+sent. That version is not the application's version. It changes only when the frames they exchange
+change, and the rules are in
+`docs/adr/0003-the-cut-host-protocol-version-is-explicit.md`.
+
+A desktop and a daemon that do not speak the same version do not connect. The desktop says which
+side is older. Update that side:
+
+- **The Cut Host is older.** Replace `/usr/local/bin/cuthulhu-cutd` with a build from the same
+  revision as the desktop, then `sudo systemctl restart cuthulhu-cutd`. A restart waits for a Job
+  already in progress. The Job keeps cutting; a new one is not accepted until the versions match.
+- **Cuthulhu is older.** Install the newer desktop. The daemon stays as it is.
+
+There is no mixed-version mode. A daemon from before this version closes the connection, and the
+desktop reports that as an older Cut Host.
+
+## Rotating a token
+
+Change that client's line under `[tokens]` in `cutd.toml` and restart. Only that desktop needs to be
+paired again — the other entries, and the clients holding them, are untouched.
+
+## Revoking one client
+
+Delete that client's line from `[tokens]` and restart:
+
+```sh
+sudo systemctl restart cuthulhu-cutd
+```
+
+Every other client keeps working. `journalctl -u cuthulhu-cutd` names which client authenticated
+and which dispatched each Job, so you can tell which line to remove. A restart issued while a cut is
+running waits for it, as above — the revocation takes effect when the Job ends.
+
+## Upgrading a host set up without sign-in (this fork)
+
+For a while this fork's Cut Host had no tokens, and a host set up then has a `cutd.toml` with no
+`[tokens]` table. Since the fork took upstream's sign-in back, the daemon refuses to start on that
+file. One command fixes it, and running it again changes nothing:
+
+```sh
+sudo cuthulhu-cutd migrate-tokens --config /etc/cuthulhu/cutd.toml
+sudo systemctl restart cuthulhu-cutd
+```
+
+It copies the file to `cutd.toml.bak-pre-tokens` (numbered if that exists), adds a `[tokens]` table
+with one client, `desktops`, and a fresh random token, makes the file readable by its owner only
+(still `cuthulhu`, even when run with `sudo`), and prints the token. A file whose old top-level `token = "..."` line is still there keeps that
+token instead, so desktops that hold it need nothing new. Each desktop then pairs with the host
+once more (Devices → the host → Pair again) using the printed token; until then it shows the host
+as needing pairing, and its other hosts are unaffected.
