@@ -81,7 +81,7 @@ export function ShapeToolDialog<T>({ form, note, onApply, onClose }: {
             Close
           </button>
         </div>
-        {note ? <span style={{ fontSize: 12, color: "var(--muted)" }}>{note}</span> : null}
+        {note ? <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>{note}</span> : null}
         {form.fields.map((f) => (
           <label key={f.key} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
             {f.kind === "checkbox" ? (
@@ -102,7 +102,7 @@ export function ShapeToolDialog<T>({ form, note, onApply, onClose }: {
                       value={String(values[f.key] ?? "")}
                       onChange={(e) => set(f.key, e.target.value)}
                     />
-                    <span style={{ width: 20, color: "var(--muted)" }}>{f.unit ?? ""}</span>
+                    <span style={{ width: 20, color: "var(--muted-foreground)" }}>{f.unit ?? ""}</span>
                   </>
                 ) : (
                   <select aria-label={f.label} value={String(values[f.key] ?? "")} onChange={(e) => set(f.key, e.target.value)}>

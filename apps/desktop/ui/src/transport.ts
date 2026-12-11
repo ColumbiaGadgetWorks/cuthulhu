@@ -48,12 +48,19 @@ export async function listen<T>(event: string, handler: EventCallback<T>): Promi
   if (event !== "device-event") return () => {};
   let live = true;
   let busy = false;
+  // Only a change is an event, as on the desktop: a cutter that stays Disconnected is said once,
+  // not every half second to listeners that act on the word (dropping the aimed cutter).
+  let last = "";
   const tick = async () => {
     if (busy || !live) return;
     busy = true;
     try {
       const status = await invoke("get_device_state");
-      if (live) handler({ event, id: 0, payload: { status } as T });
+      const seen = JSON.stringify(status);
+      if (live && seen !== last) {
+        last = seen;
+        handler({ event, id: 0, payload: { job_id: (status as { jobId?: number }).jobId ?? 0, kind: "StateChanged", status } as T });
+      }
     } catch {
       // A missed poll is retried on the next tick; the page's own calls report a server that is down.
     } finally {

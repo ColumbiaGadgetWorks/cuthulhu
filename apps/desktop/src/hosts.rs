@@ -21,6 +21,10 @@ pub struct PairedHost {
     pub address: String,
     /// The certificate fingerprint accepted at pairing. A change is a refusal, never a prompt.
     pub fingerprint: String,
+    /// Defaulted, not required: a host paired while the fork had no sign-in was saved without one,
+    /// and refusing the file would drop every saved host on the next save. An empty token is
+    /// refused by the host, and the operator pairs that host again (FORK.md, Migrations).
+    #[serde(default)]
     pub token: String,
 }
 
@@ -118,24 +122,6 @@ pub fn load_or_warn(path: Option<&Path>, on_error: impl FnOnce(&HostsError)) -> 
     }
 }
 
-/// The next unused id.
-///
-/// Counts past the highest ever used rather than filling gaps: a saved reference to a host the
-/// operator forgot must not quietly start meaning a different Pi.
-///
-// ponytail: ids are `host-N` because a handful of hosts on one desktop cannot exhaust them and
-// they read well in a log. If hosts ever sync between machines this needs to be random instead,
-// since two desktops would both mint `host-1`.
-pub fn next_id(existing: &[PairedHost]) -> HostId {
-    let highest = existing
-        .iter()
-        .filter_map(|h| h.id.0.strip_prefix("host-"))
-        .filter_map(|n| n.parse::<u32>().ok())
-        .max()
-        .unwrap_or(0);
-    HostId(format!("host-{}", highest + 1))
-}
-
 /// Mark every device as belonging to `id`.
 ///
 /// A Cut Host does not know its own `HostId` — the desktop mints it at pairing and the daemon
@@ -153,6 +139,22 @@ pub fn stamp_host(id: &HostId, devices: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
 mod tests {
     use super::*;
     use driver_core::{DeviceInfo, TransportKind};
+
+    #[test]
+    fn a_host_saved_without_a_token_still_loads_and_keeps_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        std::fs::write(
+            &path,
+            r#"[{"id":"h1","name":"Pi","address":"10.0.0.2:7878","fingerprint":"ab"},
+                {"id":"h2","name":"Shop","address":"10.0.0.3:7878","fingerprint":"cd","token":"t"}]"#,
+        )
+        .unwrap();
+        let hosts = load(&path).unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].token, "");
+        assert_eq!(hosts[1].token, "t");
+    }
 
     fn a_device(instance: &str) -> DeviceInfo {
         DeviceInfo {
@@ -241,21 +243,6 @@ mod tests {
         let path = dir.path().join("hosts.json");
         std::fs::write(&path, "{ not json").unwrap();
         assert!(matches!(load(&path), Err(HostsError::Malformed(_))));
-    }
-
-    #[test]
-    fn a_new_id_never_collides_with_one_already_paired() {
-        assert_eq!(next_id(&[]), HostId("host-1".into()));
-        assert_eq!(next_id(&[a_host("host-1", "a")]), HostId("host-2".into()));
-        // A gap left by a forgotten host must not be reused: a stale reference to `host-2`
-        // would silently start meaning a different Pi.
-        assert_eq!(next_id(&[a_host("host-1", "a"), a_host("host-3", "c")]), HostId("host-4".into()));
-    }
-
-    /// An id nobody minted must not derail minting the next one.
-    #[test]
-    fn an_unrecognised_id_shape_does_not_stop_a_new_one() {
-        assert_eq!(next_id(&[a_host("imported-by-hand", "a")]), HostId("host-1".into()));
     }
 
     /// Pairing a Pi is optional. A corrupt `hosts.json` must not be a reason the app refuses to

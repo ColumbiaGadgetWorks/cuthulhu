@@ -44,10 +44,10 @@ export function PiFilesDialog({ onOpen, onClose }: { onOpen: (name: string) => v
           <div style={{ flex: 1 }} />
           <button style={button} onClick={onClose}>Close</button>
         </div>
-        <span style={{ fontSize: 12, color: "var(--muted)" }}>Saved on the Pi</span>
+        <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>Saved on the Pi</span>
         <div style={{ overflowY: "auto", minHeight: 60, border: "1px solid var(--border)" }}>
           {files === null && error === null ? <p style={{ fontSize: 12, padding: 8, margin: 0 }}>Loading…</p> : null}
-          {files?.length === 0 ? <p style={{ fontSize: 12, padding: 8, margin: 0, color: "var(--muted)" }}>Nothing saved on the Pi yet.</p> : null}
+          {files?.length === 0 ? <p style={{ fontSize: 12, padding: 8, margin: 0, color: "var(--muted-foreground)" }}>Nothing saved on the Pi yet.</p> : null}
           {files?.map((f) => (
             <button
               key={f.name}
@@ -56,7 +56,7 @@ export function PiFilesDialog({ onOpen, onClose }: { onOpen: (name: string) => v
               style={{ ...button, display: "flex", width: "100%", border: "none", borderBottom: "1px solid var(--border)", textAlign: "left", gap: 8 }}
             >
               <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.name}</span>
-              <span style={{ color: "var(--muted)", fontSize: 11 }}>{when(f.modified)}</span>
+              <span style={{ color: "var(--muted-foreground)", fontSize: 11 }}>{when(f.modified)}</span>
             </button>
           ))}
         </div>
